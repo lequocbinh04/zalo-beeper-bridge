@@ -9,13 +9,15 @@ import type { Bridge } from "matrix-appservice-bridge";
 import { OWNER_JOIN_RETRY_MS, PortalManager } from "../portal-manager.ts";
 import { MappingStore } from "../mapping-store.ts";
 import { PuppetRegistry } from "../puppet-registry.ts";
+import { buildRoomFeatures, ROOM_FEATURES_EVENT_TYPE } from "../../matrix/room-features.ts";
+import type { ZaloThreadType } from "../../zalo/types.ts";
 
 const OWNER = "@owner:beeper.com";
 const BRANDING = { name: "Zalo", logoPath: "assets/zalo-logo.png", networkId: "zalo", stateKey: "beeper.local/sh-zalo" };
 
 function mockBridge(ownerJoinError?: Error) {
   const intent = {
-    createRoom: vi.fn(async () => ({ room_id: "!new:x" })),
+    createRoom: vi.fn(async (_opts: unknown) => ({ room_id: "!new:x" })),
     ensureRegistered: vi.fn(async () => undefined),
     setDisplayName: vi.fn(async () => undefined),
     setAvatarUrl: vi.fn(async () => undefined),
@@ -105,5 +107,50 @@ describe("PortalManager owner auto-join retry", () => {
     expect(intent.join).toHaveBeenCalledWith("!b:x");
     await portals.joinOwnerToExistingPortals(); // already joined: no repeat calls
     expect(intent.join).toHaveBeenCalledTimes(2);
+  });
+});
+
+// hungryserv joins initial members at creation (as for bridgev2 portals), so the owner
+// never passes through an invite — which is what makes Beeper file a chat as a Request.
+describe("PortalManager owner joined at room creation", () => {
+  const BOT = "@sh-zalobot:beeper.local";
+  const features = (t: ZaloThreadType) => buildRoomFeatures(t, { mediaMaxBytes: 10 * 1024 * 1024 });
+  const OWNER_AT_CREATION = { "com.beeper.auto_join_invites": true, "com.beeper.initial_members": [OWNER] };
+  const STATE_TYPES = ["m.room.encryption", "io.element.functional_members", ROOM_FEATURES_EVENT_TYPE, ROOM_FEATURES_EVENT_TYPE];
+
+  function manager(bridge: Bridge): PortalManager {
+    return new PortalManager(bridge, store, new PuppetRegistry(bridge, store, "beeper.local"), OWNER, BRANDING, { encryption: true, roomFeatures: features });
+  }
+  const stateTypes = (createArgs: unknown) =>
+    (createArgs as { options: { initial_state: Array<{ type: string }> } }).options.initial_state.map((e) => e.type);
+
+  it("DM portal: the ghost's createRoom joins the owner, keeping invite, is_direct and initial_state", async () => {
+    const { bridge, intent } = mockBridge();
+    await manager(bridge).getOrCreatePortal({ threadId: "u1", threadType: "user", senderId: "u1", senderName: "Alice" });
+
+    expect(intent.createRoom).toHaveBeenCalledTimes(1);
+    expect(intent.createRoom.mock.calls[0]?.[0]).toMatchObject({
+      createAsClient: true,
+      options: { invite: [OWNER, BOT], is_direct: true, ...OWNER_AT_CREATION },
+    });
+    expect(stateTypes(intent.createRoom.mock.calls[0]?.[0])).toEqual(STATE_TYPES);
+  });
+
+  it("group portal: the bot's createRoom joins the owner, keeping invite and initial_state", async () => {
+    const { bridge, intent } = mockBridge();
+    await manager(bridge).getOrCreatePortal({ threadId: "g1", threadType: "group", senderId: "u1", resolveGroupName: async () => "Nhóm" });
+
+    expect(intent.createRoom).toHaveBeenCalledTimes(1);
+    expect(intent.createRoom.mock.calls[0]?.[0]).toMatchObject({ options: { invite: [OWNER], ...OWNER_AT_CREATION } });
+    expect(stateTypes(intent.createRoom.mock.calls[0]?.[0])).toEqual(STATE_TYPES);
+  });
+
+  it("still joins the owner after creation, for homeservers that ignore the keys", async () => {
+    const { bridge, intent } = mockBridge();
+    const ownerIntent = { ...intent, opts: { registered: false }, join: vi.fn(async () => undefined) };
+    (bridge.getIntent as ReturnType<typeof vi.fn>).mockImplementation((uid?: string) => (uid === OWNER ? ownerIntent : intent));
+    await manager(bridge).getOrCreatePortal({ threadId: "g1", threadType: "group", senderId: "u1" });
+
+    expect(ownerIntent.join).toHaveBeenCalledWith("!new:x");
   });
 });
