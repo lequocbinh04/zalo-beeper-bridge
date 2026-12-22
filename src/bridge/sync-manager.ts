@@ -11,7 +11,7 @@ import type { InboundHandler } from "./inbound-handler.ts";
 import type { MappingStore } from "./mapping-store.ts";
 import type { PortalManager } from "./portal-manager.ts";
 import { orderForBackfill } from "../matrix/historical-send.ts";
-import type { ZaloMessage } from "../zalo/types.ts";
+import type { ZaloMessage, ZaloThreadType } from "../zalo/types.ts";
 import type { ZaloClient } from "../zalo/zalo-client.ts";
 
 const PACE_MS = 1_500;
@@ -120,23 +120,24 @@ export class SyncManager {
 
   private async doRun(): Promise<string> {
     const { zalo, portals } = this.deps;
+    // Pinned entries arrive already typed (Zalo's u<uid>/g<groupId> prefix, decoded by
+    // the client), so they need no help from the group list to be classified.
     const pinned = await zalo.getPinnedThreadIds();
     const groupIds = await zalo.getAllGroupIds();
-    // Without the group list we cannot classify pinned ids — a pinned group
-    // misfiled as a DM would persist a corrupt portal with no repair path. Abort.
-    if (groupIds === null) return "Sync aborted: could not fetch the group list from Zalo (classification unsafe). Try again shortly.";
-    const groupSet = new Set(groupIds);
+    const failures: string[] = [];
 
     // Pinned first (user-curated), then top groups up to the limit
-    const targets: Array<{ threadId: string; type: "user" | "group" }> = [];
-    for (const id of pinned) targets.push({ threadId: id, type: groupSet.has(id) ? "group" : "user" });
-    for (const id of groupIds.slice(0, GROUP_LIMIT)) {
-      if (!targets.some((t) => t.threadId === id)) targets.push({ threadId: id, type: "group" });
+    const targets: Array<{ threadId: string; type: ZaloThreadType }> = pinned.map((p) => ({ threadId: p.threadId, type: p.threadType }));
+    if (groupIds === null) {
+      failures.push("could not fetch the group list from Zalo — only pinned conversations were synced");
+    } else {
+      for (const id of groupIds.slice(0, GROUP_LIMIT)) {
+        if (!targets.some((t) => t.type === "group" && t.threadId === id)) targets.push({ threadId: id, type: "group" });
+      }
     }
 
     let portalsEnsured = 0;
     let backfilled = 0;
-    const failures: string[] = [];
 
     for (const target of targets) {
       await sleep(this.paceMs);

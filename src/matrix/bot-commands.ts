@@ -119,7 +119,94 @@ async function handleStatus(ctx: BotCommandContext, roomId: string): Promise<voi
   await ctx.bridge.getIntent().sendText(roomId, lines.join("\n"));
 }
 
-/** Handles bot-directed events. Returns true when the event was consumed. */
+// Commands run DETACHED from the Matrix transaction that carried them: `login` waits
+// for a QR scan and `sync` backfills for minutes. Holding the transaction (or the
+// owner's inbound queue) that long would time out bbctl proxy (10s) and make
+// hungryserv redeliver. Replies still land in the management room; a crash is logged
+// and reported there. Commands start in arrival order (each one's synchronous prefix
+// runs before handleBotEvent returns), but may finish out of order.
+const inFlightCommands = new Set<Promise<void>>();
+let loginInFlight = false;
+
+function runDetached(ctx: BotCommandContext, roomId: string, command: string, run: () => Promise<void>): void {
+  const task = (async () => {
+    try {
+      await run();
+    } catch (err) {
+      console.error(`[bot] command '${command}' failed:`, err);
+      try {
+        await ctx.bridge.getIntent().sendText(roomId, `Command '${command}' failed: ${(err as Error).message}`);
+      } catch {
+        // management room unreachable — already logged above
+      }
+    }
+  })();
+  inFlightCommands.add(task);
+  void task.finally(() => inFlightCommands.delete(task));
+}
+
+/** Resolves once every detached command has finished (tests). */
+export async function botCommandsIdle(): Promise<void> {
+  while (inFlightCommands.size > 0) await Promise.allSettled([...inFlightCommands]);
+}
+
+async function runCommand(ctx: BotCommandContext, botUserId: string, roomId: string, command: string): Promise<void> {
+  const intent = ctx.bridge.getIntent();
+  switch (command) {
+    case "ping":
+      await intent.sendText(roomId, `pong! uptime ${formatUptime()}`);
+      return;
+    case "login": {
+      // Detached, so a second 'login' no longer queues behind the first — refuse it
+      if (loginInFlight) {
+        await intent.sendText(roomId, "A login is already in progress — scan the QR above, or wait for it to time out.");
+        return;
+      }
+      loginInFlight = true;
+      try {
+        // QR secrecy: only the owner's DM may display it (command auth stays owner-only)
+        if (!(await isOwnerDm(ctx, botUserId, roomId))) {
+          await intent.sendText(
+            roomId,
+            "Refusing to post the login QR here — it grants full access to the Zalo account. Open this bot's direct message chat and send 'login' there.",
+          );
+          return;
+        }
+        await handleLogin(ctx, roomId);
+      } finally {
+        loginInFlight = false;
+      }
+      return;
+    }
+    case "logout":
+      ctx.zalo.logout();
+      await intent.sendText(roomId, "Logged out of Zalo; saved credentials cleared.");
+      // Any login QR still in history must not outlive the session it belongs to
+      await redactAllPostedQrs(ctx, "logged out");
+      return;
+    case "status":
+      await handleStatus(ctx, roomId);
+      return;
+    case "sync": {
+      if (!ctx.runSync || !ctx.zalo.isLoggedIn) {
+        await intent.sendText(roomId, "Sync unavailable — log in to Zalo first.");
+        return;
+      }
+      await intent.sendText(roomId, "Syncing pinned conversations + top groups, then backfilling recent group and DM history (paced to protect the account)...");
+      const summary = await ctx.runSync();
+      await intent.sendText(roomId, summary);
+      return;
+    }
+  }
+}
+
+const COMMANDS = new Set(["ping", "login", "logout", "status", "sync"]);
+
+/**
+ * Handles bot-directed events. Returns true when the event was consumed. Commands
+ * are only STARTED here (see runDetached) — the promise resolves without waiting
+ * for them, so a long command never holds the transaction ack.
+ */
 export async function handleBotEvent(ctx: BotCommandContext, event: WeakEvent): Promise<boolean> {
   const botUserId = ctx.bridge.getBot().getUserId();
   if (event.sender === botUserId) return true; // ignore own echoes
@@ -137,43 +224,9 @@ export async function handleBotEvent(ctx: BotCommandContext, event: WeakEvent): 
   if (event.type !== "m.room.message") return false;
   if (event.sender !== ctx.ownerUserId) return false; // commands are owner-only
   const body = (event.content as { body?: string }).body?.trim().toLowerCase();
+  if (!body || !COMMANDS.has(body)) return false;
 
-  switch (body) {
-    case "ping":
-      await ctx.bridge.getIntent().sendText(event.room_id, `pong! uptime ${formatUptime()}`);
-      return true;
-    case "login": {
-      // QR secrecy: only the owner's DM may display it (command auth stays owner-only)
-      if (!(await isOwnerDm(ctx, botUserId, event.room_id))) {
-        await ctx.bridge.getIntent().sendText(
-          event.room_id,
-          "Refusing to post the login QR here — it grants full access to the Zalo account. Open this bot's direct message chat and send 'login' there.",
-        );
-        return true;
-      }
-      await handleLogin(ctx, event.room_id);
-      return true;
-    }
-    case "logout":
-      ctx.zalo.logout();
-      await ctx.bridge.getIntent().sendText(event.room_id, "Logged out of Zalo; saved credentials cleared.");
-      // Any login QR still in history must not outlive the session it belongs to
-      await redactAllPostedQrs(ctx, "logged out");
-      return true;
-    case "status":
-      await handleStatus(ctx, event.room_id);
-      return true;
-    case "sync": {
-      if (!ctx.runSync || !ctx.zalo.isLoggedIn) {
-        await ctx.bridge.getIntent().sendText(event.room_id, "Sync unavailable — log in to Zalo first.");
-        return true;
-      }
-      await ctx.bridge.getIntent().sendText(event.room_id, "Syncing pinned conversations + top groups, then backfilling recent group and DM history (paced to protect the account)...");
-      const summary = await ctx.runSync();
-      await ctx.bridge.getIntent().sendText(event.room_id, summary);
-      return true;
-    }
-    default:
-      return false;
-  }
+  const roomId = event.room_id;
+  runDetached(ctx, roomId, body, () => runCommand(ctx, botUserId, roomId, body));
+  return true;
 }

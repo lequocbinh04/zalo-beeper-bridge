@@ -78,6 +78,26 @@ function markOwnHistory(raw: RawZaloMessage, ownId: string): RawZaloMessage {
   return { ...raw, isSelf: true };
 }
 
+/** A pinned conversation with its type prefix decoded. */
+export interface PinnedThread {
+  threadId: string;
+  threadType: ZaloThreadType;
+}
+
+/**
+ * Decodes one entry of getPinConversations().conversations. Zalo keys pins by a
+ * type-prefixed conversation id — `u<uid>` for a DM, `g<groupId>` for a group — the
+ * same form zca-js setPinnedConversations writes to /api/pinconvers/updatev2. The
+ * raw entry is NOT a uid: getUserInfo("u…") fails with "invalid parameter".
+ * Returns null for anything else (callers skip it).
+ */
+export function parsePinnedConversationId(raw: unknown): PinnedThread | null {
+  if (typeof raw !== "string") return null;
+  const m = /^([ug])(\d+)$/.exec(raw.trim());
+  if (!m?.[1] || !m[2]) return null;
+  return { threadId: m[2], threadType: m[1] === "g" ? "group" : "user" };
+}
+
 export interface ZaloClientOptions {
   credsPath: string;
   messagesPerMinute: number;
@@ -416,15 +436,30 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
     }
   }
 
-  /** Thread ids the user pinned in Zalo (conversation sync targets). */
-  async getPinnedThreadIds(): Promise<string[]> {
+  /** Conversations the user pinned in Zalo (sync targets), prefix stripped and typed. */
+  async getPinnedThreadIds(): Promise<PinnedThread[]> {
     if (!this.api) return [];
+    let raw: unknown[];
     try {
-      return (await this.api.getPinConversations()).conversations ?? [];
+      raw = (await this.api.getPinConversations()).conversations ?? [];
     } catch (err) {
       console.warn("getPinConversations failed:", (err as Error).message);
       return [];
     }
+    const out: PinnedThread[] = [];
+    const seen = new Set<string>();
+    for (const entry of raw) {
+      const pinned = parsePinnedConversationId(entry);
+      if (!pinned) {
+        this.opts.debugLog?.(`[zalo] skipping pinned conversation with unrecognized id format: ${JSON.stringify(entry)}`);
+        continue;
+      }
+      const key = `${pinned.threadType}:${pinned.threadId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(pinned);
+    }
+    return out;
   }
 
   /** All group ids the account belongs to. null = fetch FAILED (callers must not treat as "no groups"). */

@@ -13,6 +13,10 @@ const configSchema = z.object({
     port: z.number().int().positive(),
     // Only this MXID may issue bot commands (single-user bridge)
     owner: z.string().regex(/^@.+:.+$/, "must be a full Matrix ID like @user:beeper.com"),
+    // Longest the bridge holds a transaction's ack while its handlers run; past it the
+    // transaction is acked and handlers continue in the background. Must stay under
+    // bbctl proxy's 10s request timeout, or hungryserv redelivers the transaction.
+    transactionAckTimeoutMs: z.number().int().min(1_000).max(9_500).default(8_000),
   }),
   zalo: z.object({
     credsPath: z.string().min(1).default("zalo-creds.session.json"),

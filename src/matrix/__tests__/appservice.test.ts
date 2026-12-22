@@ -1,12 +1,15 @@
-// Inbound transaction behavior: ack AFTER message handlers finish (crash-safe retry),
-// per-sender serialization with a timeout that can't wedge the queue, and proxy
-// reconnection detection from a quiet-gap in appservice traffic.
+// Inbound transaction behavior: ack AFTER message handlers finish (crash-safe retry)
+// but never past the per-transaction deadline (bbctl proxy times out at 10s), txnId
+// redelivery dedup, per-sender serialization with a timeout that can't wedge the
+// queue, and proxy reconnection detection from a quiet-gap in appservice traffic.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppService } from "matrix-appservice";
 import type { WeakEvent } from "matrix-appservice-bridge";
 import {
   HANDLER_TIMEOUT_MS,
   PROXY_RECONNECT_GAP_MS,
+  TXN_ACK_DEADLINE_MS,
+  type TxnProcessing,
   createInboundEventDispatcher,
   createTransactionHook,
   type InboundCrypto,
@@ -127,56 +130,128 @@ describe("patched onTransaction (deferred ack)", () => {
     vi.useRealTimers();
   });
 
+  /** Hook result whose handlers finish with `done` (crypto intake already complete). */
+  const processing = (done: Promise<void>, cryptoIntake: Promise<void> = Promise.resolve()): TxnProcessing => ({ cryptoIntake, done });
+  const deferred = () => {
+    let resolve: () => void = () => undefined;
+    let reject: (err: Error) => void = () => undefined;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const txn = (txnId: string) => ({ body: { events: [messageEvent()] }, params: { txnId } });
+
   it("acks message transactions only AFTER the hook completes", async () => {
     const order: string[] = [];
-    let release: (() => void) | undefined;
-    setTransactionAckHook(async () => {
+    const handlers = deferred();
+    setTransactionAckHook(() => {
       order.push("hook:start");
-      await new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      order.push("hook:done");
+      return processing(handlers.promise.then(() => void order.push("hook:done")));
     });
     const as = fakeAppService();
     const res = fakeRes();
-    onTransaction.call(
-      as,
-      { body: { events: [messageEvent()] }, params: { txnId: "t1" } },
-      res,
-    );
+    onTransaction.call(as, txn("t1"), res);
     await vi.advanceTimersByTimeAsync(1);
     expect(as.lastProcessedTxnId).toBe("t1");
     expect(res.send).not.toHaveBeenCalled(); // still unacked while the handler runs
-    release?.();
+    handlers.resolve();
     await vi.advanceTimersByTimeAsync(1);
     expect(order).toEqual(["hook:start", "hook:done"]);
     expect(res.send).toHaveBeenCalledWith({});
   });
 
   it("acks even when the handler fails (no poison-message loop)", async () => {
-    setTransactionAckHook(async () => {
-      throw new Error("boom");
-    });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    setTransactionAckHook(() => processing(Promise.reject(new Error("boom"))));
     const as = fakeAppService();
     const res = fakeRes();
-    onTransaction.call(as, { body: { events: [messageEvent()] }, params: { txnId: "t1" } }, res);
+    onTransaction.call(as, txn("t1"), res);
     await vi.advanceTimersByTimeAsync(1);
     expect(res.send).toHaveBeenCalledWith({});
+    errors.mockRestore();
   });
 
-  it("treats a duplicate txnId as already-processed and acks immediately", async () => {
-    const hook = vi.fn(async () => undefined);
+  it("acks at the deadline while handlers keep running, and still logs their later failure", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const warns = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const handlers = deferred();
+    setTransactionAckHook(() => processing(handlers.promise));
+    const res = fakeRes();
+    onTransaction.call(fakeAppService(), txn("t1"), res);
+    await vi.advanceTimersByTimeAsync(TXN_ACK_DEADLINE_MS - 1);
+    expect(res.send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(res.send).toHaveBeenCalledTimes(1); // under bbctl proxy's 10s, handler still busy
+    expect(TXN_ACK_DEADLINE_MS).toBeLessThan(10_000);
+    handlers.reject(new Error("late failure"));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining("inbound handler failed"), expect.objectContaining({ message: "late failure" }));
+    expect(res.send).toHaveBeenCalledTimes(1);
+    errors.mockRestore();
+    warns.mockRestore();
+  });
+
+  it("honours a configured deadline", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    setTransactionAckHook(() => processing(new Promise(() => undefined)), 2_000);
+    const res = fakeRes();
+    onTransaction.call(fakeAppService(), txn("t1"), res);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(res.send).toHaveBeenCalledWith({});
+    vi.mocked(console.warn).mockRestore();
+  });
+
+  it("never acks before the crypto intake finished, even past the deadline", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const crypto = deferred();
+    setTransactionAckHook(() => processing(new Promise(() => undefined), crypto.promise));
+    const res = fakeRes();
+    onTransaction.call(fakeAppService(), txn("t1"), res);
+    await vi.advanceTimersByTimeAsync(TXN_ACK_DEADLINE_MS * 2);
+    expect(res.send).not.toHaveBeenCalled();
+    crypto.resolve();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(res.send).toHaveBeenCalledWith({}); // deadline long gone: ack right after intake
+    vi.mocked(console.warn).mockRestore();
+  });
+
+  it("treats a duplicate of an acked txnId as already-processed and acks immediately", async () => {
+    const hook = vi.fn(() => processing(Promise.resolve()));
     setTransactionAckHook(hook);
     const as = fakeAppService();
-    as.lastProcessedTxnId = "t1"; // proxy retry of the same transaction
+    onTransaction.call(as, txn("t1"), fakeRes());
+    await vi.advanceTimersByTimeAsync(1);
     const res = fakeRes();
-    onTransaction.call(as, { body: { events: [messageEvent()] }, params: { txnId: "t1" } }, res);
+    onTransaction.call(as, txn("t1"), res); // proxy retry of the same transaction
     expect(res.send).toHaveBeenCalledWith({}); // synchronous ack
-    expect(hook).not.toHaveBeenCalled();
+    expect(hook).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not rerun a redelivered txnId whose first copy is still in flight, even after other transactions", async () => {
+    const first = deferred();
+    const hook = vi.fn((_body: unknown) => processing(hook.mock.calls.length === 1 ? first.promise : Promise.resolve()));
+    setTransactionAckHook(hook);
+    const as = fakeAppService();
+    const res1 = fakeRes();
+    onTransaction.call(as, txn("t1"), res1);
+    onTransaction.call(as, txn("t2"), fakeRes()); // t2 moves upstream's lastProcessedTxnId on
+    await vi.advanceTimersByTimeAsync(1);
+    const retry = fakeRes();
+    onTransaction.call(as, txn("t1"), retry);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(hook).toHaveBeenCalledTimes(2); // t1 + t2 only
+    expect(retry.send).not.toHaveBeenCalled(); // waits for the original's ack
+    first.resolve();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(res1.send).toHaveBeenCalledWith({});
+    expect(retry.send).toHaveBeenCalledWith({});
+    expect(hook).toHaveBeenCalledTimes(2);
   });
 
   it("emits ephemeral events and acks ephemeral-only transactions immediately", async () => {
-    setTransactionAckHook(async () => undefined);
+    setTransactionAckHook(() => processing(Promise.resolve()));
     const as = fakeAppService();
     const res = fakeRes();
     onTransaction.call(
@@ -200,7 +275,7 @@ describe("patched onTransaction (deferred ack)", () => {
   });
 
   it("notifies the proxy-reconnect listener when traffic resumes after a quiet gap", async () => {
-    setTransactionAckHook(async () => undefined);
+    setTransactionAckHook(() => processing(Promise.resolve()));
     const onReconnect = vi.fn();
     setProxyReconnectListener(onReconnect);
     const as = fakeAppService();
@@ -238,7 +313,7 @@ describe("createTransactionHook (E2EE)", () => {
     const hook = createTransactionHook(async (e) => {
       dispatched.push(e);
     });
-    await hook({ events: [messageEvent(), encrypted()] });
+    await hook({ events: [messageEvent(), encrypted()] }).done;
     expect(dispatched.map((e) => e.type)).toEqual(["m.room.message", "m.room.encrypted"]);
   });
 
@@ -253,7 +328,7 @@ describe("createTransactionHook (E2EE)", () => {
       { crypto },
     );
     const body = { events: [encrypted()], to_device: [] };
-    await hook(body);
+    await hook(body).done;
     expect(crypto.processTransaction).toHaveBeenCalledWith(body);
     expect(order).toEqual(["crypto", "decrypt:$enc", "dispatch:$enc"]);
     expect(dispatched[0]).toMatchObject({ type: "m.room.message", event_id: "$enc", content: { body: "plain" } });
@@ -262,7 +337,7 @@ describe("createTransactionHook (E2EE)", () => {
   it("skips events that cannot be decrypted yet (they come back via the late handler)", async () => {
     const { crypto } = fakeCrypto(async () => null);
     const dispatch = vi.fn(async () => undefined);
-    await createTransactionHook(dispatch, { crypto })({ events: [encrypted(), messageEvent({ event_id: "$plain" })] });
+    await createTransactionHook(dispatch, { crypto })({ events: [encrypted(), messageEvent({ event_id: "$plain" })] }).done;
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ event_id: "$plain" }));
   });
@@ -272,7 +347,7 @@ describe("createTransactionHook (E2EE)", () => {
     const dispatch = vi.fn(async () => undefined);
     await createTransactionHook(dispatch, { crypto, isAppserviceUser: (s) => s.startsWith("@sh-zalo") })({
       events: [encrypted({ sender: "@sh-zalo_1:beeper.local" })],
-    });
+    }).done;
     expect(crypto.decryptEvent).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
   });
@@ -283,8 +358,53 @@ describe("createTransactionHook (E2EE)", () => {
       decryptEvent: async () => Promise.reject(new Error("olm down")),
     };
     const dispatch = vi.fn(async () => undefined);
-    await createTransactionHook(dispatch, { crypto })({ events: [messageEvent({ event_id: "$p" }), encrypted()] });
+    await createTransactionHook(dispatch, { crypto })({ events: [messageEvent({ event_id: "$p" }), encrypted()] }).done;
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ event_id: "$p" }));
+  });
+  it("reports crypto intake separately, before any handler finishes", async () => {
+    const { crypto } = fakeCrypto(async (e) => e);
+    let release: () => void = () => undefined;
+    const hook = createTransactionHook(() => new Promise<void>((resolve) => (release = resolve)), { crypto });
+    const result = hook({ events: [messageEvent()] });
+    let done = false;
+    void result.done.then(() => (done = true));
+    await result.cryptoIntake;
+    expect(crypto.processTransaction).toHaveBeenCalledTimes(1);
+    expect(done).toBe(false);
+    release();
+    await result.done;
+  });
+
+  it("keeps per-sender order across transactions without letting a slow handler stall the next intake", async () => {
+    const { crypto } = fakeCrypto(async (e) => e);
+    const handled: string[] = [];
+    let releaseSlow: () => void = () => undefined;
+    const dispatch = createInboundEventDispatcher(async (e) => {
+      if (e.event_id === "$a1") await new Promise<void>((resolve) => (releaseSlow = resolve));
+      handled.push(e.event_id ?? "");
+    });
+    const hook = createTransactionHook(dispatch, { crypto });
+    const t1 = hook({ events: [messageEvent({ event_id: "$a1" }), messageEvent({ event_id: "$a2" })] });
+    const t2 = hook({ events: [messageEvent({ event_id: "$b1" }), messageEvent({ event_id: "$x", sender: "@other:x" })] });
+    await t2.cryptoIntake; // t1's handler is still blocked
+    expect(crypto.processTransaction).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(handled).toEqual(["$x"])); // other senders are not blocked
+    releaseSlow();
+    await Promise.all([t1.done, t2.done]);
+    expect(handled).toEqual(["$x", "$a1", "$a2", "$b1"]);
+  });
+
+  it("keeps handling the rest of a transaction when one event's handler fails", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const handled: string[] = [];
+    const hook = createTransactionHook(async (e) => {
+      if (e.event_id === "$bad") throw new Error("boom");
+      handled.push(e.event_id ?? "");
+    });
+    await hook({ events: [messageEvent({ event_id: "$bad" }), messageEvent({ event_id: "$good" })] }).done;
+    expect(handled).toEqual(["$good"]);
+    expect(errors).toHaveBeenCalledWith(expect.stringContaining("$bad"), expect.any(Error));
+    errors.mockRestore();
   });
 });
