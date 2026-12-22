@@ -22,3 +22,6 @@ bridge.db*
 .claude/settings.local.json
 logs/
 plans/
+
+# end-to-bridge encryption store (Olm/Megolm keys)
+bridge-crypto/

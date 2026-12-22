@@ -115,3 +115,46 @@ describe("PortalManager", () => {
     expect(intent.join).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("PortalManager with e2ee.enabled", () => {
+  const BRANDING = { name: "Zalo", logoPath: "assets/zalo-logo.png", networkId: "zalo", stateKey: "beeper.local/sh-zalo" };
+  const BOT = "@sh-zalobot:beeper.local";
+  const ENCRYPTED_STATE = [
+    { type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } },
+    { type: "io.element.functional_members", state_key: "", content: { service_members: [BOT] } },
+  ];
+
+  it("creates DM portals encrypted, inviting and joining the bridge bot before first use", async () => {
+    const { bridge, createRoom, intent } = mockBridge();
+    const portals = new PortalManager(bridge, store, new PuppetRegistry(bridge, store, "beeper.local"), OWNER, BRANDING, { encryption: true });
+    const portal = await portals.getOrCreatePortal({ threadId: "t1", threadType: "user", senderId: "u1", senderName: "Alice" });
+    expect(createRoom.mock.calls[0]?.[0]).toMatchObject({
+      createAsClient: true,
+      options: { is_direct: true, invite: [OWNER, BOT], initial_state: ENCRYPTED_STATE },
+    });
+    expect(intent.join).toHaveBeenCalledWith(portal.room_id);
+  });
+
+  it("creates group portals encrypted (the bot is the creator)", async () => {
+    const { bridge, createRoom } = mockBridge();
+    const portals = new PortalManager(bridge, store, new PuppetRegistry(bridge, store, "beeper.local"), OWNER, BRANDING, { encryption: true });
+    await portals.getOrCreatePortal({ threadId: "g1", threadType: "group", senderId: "u1", resolveGroupName: async () => "Nhóm" });
+    expect(createRoom.mock.calls[0]?.[0]).toMatchObject({ options: { invite: [OWNER], initial_state: ENCRYPTED_STATE } });
+  });
+
+  it("still creates the portal when the bot cannot join (logs, does not throw)", async () => {
+    const { bridge, intent } = mockBridge();
+    intent.join.mockRejectedValue(new Error("forbidden"));
+    const portals = new PortalManager(bridge, store, new PuppetRegistry(bridge, store, "beeper.local"), OWNER, BRANDING, { encryption: true });
+    await expect(portals.getOrCreatePortal({ threadId: "t2", threadType: "user", senderId: "u2" })).resolves.toMatchObject({ thread_id: "t2" });
+  });
+
+  it("leaves room creation untouched when encryption is off", async () => {
+    const { bridge, createRoom } = mockBridge();
+    const portals = new PortalManager(bridge, store, new PuppetRegistry(bridge, store, "beeper.local"), OWNER, BRANDING);
+    await portals.getOrCreatePortal({ threadId: "t3", threadType: "user", senderId: "u3" });
+    const opts = (createRoom.mock.calls[0]?.[0] as { options: Record<string, unknown> }).options;
+    expect(opts.invite).toEqual([OWNER]);
+    expect(opts).not.toHaveProperty("initial_state");
+  });
+});

@@ -193,6 +193,16 @@ export type MatrixEventHandler = (event: WeakEvent) => Promise<void> | void;
 // Read receipts and typing arrive via a SEPARATE controller callback, not onEvent
 export type MatrixEphemeralHandler = (event: EphemeralEvent) => Promise<void> | void;
 
+/** End-to-bridge encryption hooks (src/matrix/e2ee/bridge-crypto.ts implements them). */
+export interface InboundCrypto {
+  /** Feed to-device / device-list / one-time-key data and room state to the Olm machine. */
+  processTransaction(body: Record<string, unknown>): Promise<void>;
+  /** Decrypted copy of an m.room.encrypted event, or null if it cannot be decrypted now. */
+  decryptEvent(event: WeakEvent): Promise<WeakEvent | null>;
+  /** Receives events whose room key arrived after their transaction was acked. */
+  setLateDecryptionHandler?(handler: ((event: WeakEvent) => Promise<void>) | null): void;
+}
+
 export interface CreateBridgeOptions {
   /** Called when appservice traffic resumes after a quiet gap (bbctl proxy restart). */
   onProxyReconnected?: () => void;
@@ -200,20 +210,47 @@ export interface CreateBridgeOptions {
    * Bridge's `suppressEcho` used to drop those before the controller; the
    * deferred-ack hook bypasses Bridge.onEvent, so the filter moved here. */
   isAppserviceUser?: (sender: string) => boolean;
+  /** Set when `e2ee.enabled`: decrypt before the handlers ever see an event. */
+  crypto?: InboundCrypto;
+}
+
+/** Builds the deferred-ack hook body: crypto first, then per-event dispatch. */
+export function createTransactionHook(dispatch: (event: WeakEvent) => Promise<void>, options: Pick<CreateBridgeOptions, "isAppserviceUser" | "crypto"> = {}): InboundTxnHook {
+  const crypto = options.crypto;
+  return async (body) => {
+    if (crypto) {
+      // Room keys usually arrive as to-device messages in the SAME transaction as the
+      // first message they unlock, so the Olm machine must see them before dispatch.
+      try {
+        await crypto.processTransaction(body);
+      } catch (err) {
+        console.error("[e2ee] processing transaction crypto data failed:", err);
+      }
+    }
+    for (const event of body.events ?? []) {
+      // Echoes of the bridge's own posts (ghosts/bot) never reached the controller
+      // while Bridge.suppressEcho was in the path — keep it that way.
+      if (event.sender && options.isAppserviceUser?.(event.sender)) continue;
+      let toDispatch: WeakEvent | null = event;
+      if (crypto && event.type === "m.room.encrypted") {
+        toDispatch = await crypto.decryptEvent(event).catch((err: unknown) => {
+          console.error(`[e2ee] decrypting ${event.event_id} failed:`, err);
+          return null;
+        });
+        // null: queued until its room key arrives (dispatched via the late handler)
+        if (!toDispatch) continue;
+      }
+      await dispatch(toDispatch);
+    }
+  };
 }
 
 export async function createBridge(config: BridgeConfig, onEvent: MatrixEventHandler, onEphemeral: MatrixEphemeralHandler, options: CreateBridgeOptions = {}): Promise<Bridge> {
   // Transaction events flow through the deferred-ack hook (see the patch above) so a
   // crash mid-send is retried by the proxy instead of lost.
   const dispatchInbound = createInboundEventDispatcher(onEvent);
-  setTransactionAckHook(async (body) => {
-    for (const event of body.events ?? []) {
-      // Echoes of the bridge's own posts (ghosts/bot) never reached the controller
-      // while Bridge.suppressEcho was in the path — keep it that way.
-      if (event.sender && options.isAppserviceUser?.(event.sender)) continue;
-      await dispatchInbound(event);
-    }
-  });
+  setTransactionAckHook(createTransactionHook(dispatchInbound, options));
+  options.crypto?.setLateDecryptionHandler?.(dispatchInbound);
   setProxyReconnectListener(options.onProxyReconnected ?? null);
 
   const runGuarded = (label: string, fn: () => Promise<void> | void, ctx: string) => {

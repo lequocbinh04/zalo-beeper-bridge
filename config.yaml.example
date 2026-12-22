@@ -36,3 +36,12 @@ media:
   ffmpegPath: ffmpeg
   ffprobePath: ffprobe
   transcodeTimeoutMs: 120000
+e2ee:
+  # End-to-bridge encryption (see docs/e2ee-design.md). When true, the bridge bot gets
+  # its own crypto device, encrypted rooms work in both directions, and NEW portals are
+  # created encrypted. Existing portals are left as they are.
+  enabled: false
+  # Crypto store directory (Olm/Megolm keys; relative to the working directory). Back it
+  # up with bridge.db and NEVER commit it. Optional env ZALO_BRIDGE_E2EE_PASSPHRASE
+  # encrypts it at rest; otherwise a random key is kept in <storePath>/store.key (0600).
+  storePath: bridge-crypto

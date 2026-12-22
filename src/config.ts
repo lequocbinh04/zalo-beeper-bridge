@@ -52,6 +52,15 @@ const configSchema = z.object({
     dmMaxPages: z.number().int().positive().max(50).default(5),
     pageTimeoutMs: z.number().int().positive().max(120_000).default(10_000),
   }).default({ groupMessages: 30, dmMaxMessages: 100, dmMaxAgeHours: 168, dmMaxPages: 5, pageTimeoutMs: 10_000 }),
+  // End-to-bridge encryption (docs/e2ee-design.md). Off by default: the bridge then
+  // behaves exactly as before. On: the bot gets a crypto device, encrypted rooms work
+  // both ways, and NEW portals are created encrypted.
+  e2ee: z.object({
+    enabled: z.boolean().default(false),
+    // Directory for the crypto store; relative paths resolve against the working
+    // directory (like bridge.dbPath). Holds secrets — keep it with bridge.db.
+    storePath: z.string().min(1).default("bridge-crypto"),
+  }).default({ enabled: false, storePath: "bridge-crypto" }),
 });
 
 export type BridgeConfig = z.infer<typeof configSchema>;
