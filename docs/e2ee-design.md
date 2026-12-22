@@ -156,8 +156,23 @@ Key behaviours:
   - DM portals also invite the bot, and the bot joins before the first message.
     Clients only share room keys with members, so the bot must be in the room.
 - **Existing portals stay unencrypted.** If you turn encryption on in one from
-  Beeper, the bridge sees the `m.room.encryption` event, starts encrypting, and on
-  the first send invites and joins the bot if it is missing.
+  Beeper, the bridge sees the `m.room.encryption` event and starts encrypting.
+  - Right away, in the background, the bot is brought in if it is missing
+    (`PortalManager.ensureBotInPortal`). In a DM, the peer's ghost (the room's
+    creator) invites the bot, then the bot joins. Your client includes the bot's
+    device the next time it shares a room key.
+  - An undecryptable message triggers the same check, retried every 5 minutes
+    after a failure.
+  - The "could not decrypt" notice is posted by an intent that is in the room:
+    the bot, or else the DM ghost.
+- **One-time keys.** mautrix-go omits zero counts, so when the server runs out of
+  our one-time keys, bbctl forwards our device's entry as `{}`. That is read as
+  `signed_curve25519: 0`, so the machine uploads a fresh batch instead of living
+  on its fallback key.
+- **Lost `device.json`.** If `device.json` is missing or unreadable while an Olm
+  store exists, the crypto identity is reset to a new device, with a warning in
+  the log. Otherwise the store would never match the new device and the bridge
+  would crash-loop.
 
 ## 3. Setup
 
@@ -263,8 +278,9 @@ All uploads to rooms go through `room-media.ts` `uploadRoomMedia(uploader, data,
 4. Beeper→Zalo in a new portal: the message arrives on Zalo, and the bridge log
    shows no `cannot decrypt … waiting`.
 5. Reply, edit and reaction both ways in an encrypted portal.
-6. Turn on encryption in an old DM portal. The bot is invited and joins, and both
-   directions work.
+6. Turn on encryption in an old DM portal. Within seconds the log shows
+   `bridge bot is now in encrypted portal`, and both directions work. The first
+   message may still need resending.
 7. Delete the bridge device from Beeper's device list and restart. The bridge
    should create a new device on its own.
 8. The bot management room, if Beeper made it encrypted: commands and replies

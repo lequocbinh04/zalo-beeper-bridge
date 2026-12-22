@@ -9,7 +9,7 @@
 //    transactions (MSC2409/MSC3202 via bbctl proxy); m.room.encrypted timeline events
 //    are decrypted before the existing handlers see them.
 import type { WeakEvent } from "matrix-appservice-bridge";
-import { cryptoStorePaths, ensureStoreDir, loadOrCreatePassphrase, readDeviceState, wipeDevice, writeDeviceState } from "./crypto-store.ts";
+import { cryptoStorePaths, ensureStoreDir, loadOrCreatePassphrase, olmStoreExists, readDeviceState, wipeDevice, writeDeviceState } from "./crypto-store.ts";
 import { appserviceLogin, createDeviceHttp, logoutDevice } from "./http.ts";
 import { OlmEngine, type MatrixHttp } from "./olm-engine.ts";
 import type { OutgoingEncryptor, RoomClient } from "./outgoing.ts";
@@ -28,6 +28,8 @@ export const CLEARTEXT_EVENT_TYPES: ReadonlySet<string> = new Set(["m.reaction",
  * trail the timeline event by a transaction or two) before the sender is told. */
 export const PENDING_DECRYPTION_TIMEOUT_MS = 60_000;
 const MAX_PENDING_DECRYPTIONS = 200;
+/** Back-off before re-trying to bring the bot into an encrypted room after a failure. */
+export const BOT_MEMBERSHIP_RETRY_MS = 5 * 60_000;
 
 export interface BridgeCryptoConfig {
   homeserverUrl: string;
@@ -65,6 +67,11 @@ export class BridgeCrypto implements OutgoingEncryptor {
   private lateHandler: ((event: WeakEvent) => Promise<void>) | null = null;
   private undecryptableHandler: ((event: WeakEvent) => Promise<void>) | null = null;
   private botJoiner: ((roomId: string) => Promise<void>) | null = null;
+  private encryptedRoomHandler: ((roomId: string) => Promise<void>) | null = null;
+  /** rooms whose bot membership the encrypted-room handler already ensured this run */
+  private readonly botMembershipEnsured = new Set<string>();
+  /** roomId → last failed attempt (retried after BOT_MEMBERSHIP_RETRY_MS) */
+  private readonly botMembershipFailedAt = new Map<string, number>();
   /** Last unused-fallback-key list the server reported. The Rust machine reads an
    * EMPTY list as "no unused fallback key" and mints a new one, so transactions
    * that carry no fallback info must repeat the last known value. */
@@ -110,6 +117,18 @@ export class BridgeCrypto implements OutgoingEncryptor {
     this.botJoiner = joiner;
   }
 
+  /**
+   * Called (in the background) when a room turns out to be encrypted — its
+   * m.room.encryption event arrived, or an event in it could not be decrypted — so
+   * the owner can make sure the bridge bot is a member. The owner's client only
+   * shares room keys with members' devices: a portal encrypted after creation (the
+   * bot was never invited) would otherwise drop every message from Beeper. Must be
+   * idempotent; resolving marks the room done for this run, throwing retries later.
+   */
+  setEncryptedRoomHandler(handler: ((roomId: string) => Promise<void>) | null): void {
+    this.encryptedRoomHandler = handler;
+  }
+
   async start(opts: BridgeCryptoStartOptions): Promise<void> {
     this.botUserId = opts.botUserId;
     this.isAppserviceUser = opts.isAppserviceUser;
@@ -137,7 +156,17 @@ export class BridgeCrypto implements OutgoingEncryptor {
     for (let attempt = 0; attempt < 2; attempt++) {
       const previous = readDeviceState(paths);
       const reuse = previous?.userId === opts.botUserId ? previous.deviceId : undefined;
-      if (previous && !reuse) wipeDevice(paths); // registration changed bot user
+      if (previous && !reuse) {
+        console.warn(`[e2ee] crypto store belongs to ${previous.userId}, not ${opts.botUserId} — resetting the bridge's crypto identity (new device)`);
+        wipeDevice(paths);
+      } else if (!previous && olmStoreExists(paths)) {
+        // Without device.json we can't know which device the Olm account belongs to;
+        // login would mint a NEW device id and OlmMachine.initialize would then refuse
+        // the store ("account in the store doesn't match") on every restart — a crash
+        // loop under Restart=always. Start over instead.
+        console.warn(`[e2ee] ${paths.devicePath} is missing or unreadable but an Olm store exists — resetting the bridge's crypto identity (new device; previously received room keys are lost)`);
+        wipeDevice(paths);
+      }
       const login = await appserviceLogin(homeserverUrl, opts.asToken, opts.botUserId, reuse, deviceDisplayName, fetchImpl);
       if (reuse && login.deviceId !== reuse) {
         console.warn(`[e2ee] homeserver issued device ${login.deviceId} instead of ${reuse} — starting a fresh crypto store`);
@@ -150,7 +179,7 @@ export class BridgeCrypto implements OutgoingEncryptor {
         engine = await OlmEngine.open({ userId: opts.botUserId, deviceId: login.deviceId, storePath: paths.olmDir, passphrase, http });
       } catch (err) {
         throw new Error(
-          `could not open the crypto store in ${paths.olmDir} (wrong ZALO_BRIDGE_E2EE_PASSPHRASE / store.key?): ${(err as Error).message}`,
+          `could not open the crypto store in ${paths.olmDir} (wrong ZALO_BRIDGE_E2EE_PASSPHRASE / store.key? delete ${paths.dir} to start over with a new device): ${(err as Error).message}`,
           { cause: err },
         );
       }
@@ -210,6 +239,8 @@ export class BridgeCrypto implements OutgoingEncryptor {
     if (!event?.room_id) return;
     if (event.type === "m.room.encryption" && event.state_key === "") {
       this.rooms.set(event.room_id, (event.content ?? {}) as EncryptionStateContent);
+      // Off the transaction's path: inviting/joining are client-server calls.
+      void this.ensureBotMembership(event.room_id);
     } else if (event.type === "m.room.member") {
       this.members.invalidate(event.room_id);
     }
@@ -248,6 +279,8 @@ export class BridgeCrypto implements OutgoingEncryptor {
     const timer = setTimeout(() => void this.expirePending(id), timeout);
     timer.unref();
     this.pending.set(id, { event, timer });
+    // No key usually means our device was not a recipient — is the bot even in the room?
+    void this.ensureBotMembership(event.room_id);
     console.warn(`[e2ee] cannot decrypt ${id} in ${event.room_id} yet (${err.message}) — waiting up to ${Math.round(timeout / 1000)}s for the room key`);
   }
 
@@ -321,6 +354,23 @@ export class BridgeCrypto implements OutgoingEncryptor {
       rotationPeriodMs: encryption.rotation_period_ms,
       rotationPeriodMessages: encryption.rotation_period_msgs,
     });
+  }
+
+  private async ensureBotMembership(roomId: string): Promise<void> {
+    const handler = this.encryptedRoomHandler;
+    if (!handler || this.botMembershipEnsured.has(roomId)) return;
+    const failedAt = this.botMembershipFailedAt.get(roomId);
+    if (failedAt !== undefined && Date.now() - failedAt < BOT_MEMBERSHIP_RETRY_MS) return;
+    this.botMembershipEnsured.add(roomId); // claim: concurrent triggers must not race
+    try {
+      await handler(roomId);
+      this.botMembershipFailedAt.delete(roomId);
+      this.members.invalidate(roomId);
+    } catch (err) {
+      this.botMembershipEnsured.delete(roomId);
+      this.botMembershipFailedAt.set(roomId, Date.now());
+      console.warn(`[e2ee] could not make sure the bridge bot is in encrypted room ${roomId} (retry in ${BOT_MEMBERSHIP_RETRY_MS / 60_000} min):`, (err as Error).message);
+    }
   }
 
   /**
