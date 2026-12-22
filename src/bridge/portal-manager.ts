@@ -74,6 +74,18 @@ export class PortalManager {
     }
   }
 
+  /**
+   * Startup sweep: join the owner to every existing portal. Portals created while the
+   * owner auto-join was broken (or by an older version) sit in Beeper's Requests with
+   * their history hidden until accepted; quiet groups would otherwise wait for the next
+   * inbound message to trigger ensureOwnerJoined. Sequential to stay gentle on hungryserv.
+   */
+  async joinOwnerToExistingPortals(): Promise<void> {
+    for (const portal of this.store.getAllPortals()) {
+      await this.ensureOwnerJoined(portal.room_id);
+    }
+  }
+
   isPortalRoom(roomId: string): boolean {
     return this.store.isPortalRoom(roomId);
   }
@@ -120,7 +132,15 @@ export class PortalManager {
       // Membership probe failed; fall through to the join attempt.
     }
     try {
-      await this.bridge.getIntent(this.ownerUserId).join(roomId);
+      const intent = this.bridge.getIntent(this.ownerUserId);
+      // The owner is outside the appservice namespace, so ensureRegistered would fail
+      // with M_EXCLUSIVE — but hungryserv lets the as_token act as the owner (verified
+      // live: POST /rooms/{id}/join?user_id=<owner> → 200, the same capability the
+      // double-puppeted sends rely on). Mark it pre-registered so join() skips that step
+      // and new portals land in the inbox instead of Beeper's Requests.
+      const opts = (intent as unknown as { opts?: { registered?: boolean } }).opts;
+      if (opts) opts.registered = true;
+      await intent.join(roomId);
       this.ownerJoined.add(roomId);
       this.ownerJoinFailedAt.delete(roomId);
     } catch (err) {

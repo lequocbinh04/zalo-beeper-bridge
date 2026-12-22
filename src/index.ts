@@ -314,6 +314,7 @@ if (e2ee) {
 await ensureNetworkIdentity(bridge, branding);
 // Backfill the network chip on portals created before branding existed
 void portals.rebrandExistingPortals().catch((err) => console.warn("portal rebrand failed:", err));
+void portals.joinOwnerToExistingPortals().catch((err) => console.warn("owner portal join sweep failed:", err));
 
 // Silent cookie re-login at startup; QR (via 'login' command) when absent/expired
 if (await zalo.loginFromSavedCredentials()) {

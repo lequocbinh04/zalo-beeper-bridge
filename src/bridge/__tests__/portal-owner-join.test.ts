@@ -79,4 +79,31 @@ describe("PortalManager owner auto-join retry", () => {
     await portals.getOrCreatePortal({ threadId: "t1", threadType: "user", senderId: "u1" });
     expect(intent.join).toHaveBeenCalledTimes(1);
   });
+
+  it("joins as the owner without registering it (M_EXCLUSIVE on beeper.com)", async () => {
+    store.insertPortal({ thread_id: "t1", thread_type: "user", room_id: "!room:x", name: "Alice" });
+    const { bridge, intent } = mockBridge();
+    const ownerIntent = { ...intent, opts: { registered: false }, join: vi.fn(async function (this: unknown) {
+      // registration must already be skipped by the time join runs
+      expect(ownerIntent.opts.registered).toBe(true);
+    }) };
+    (bridge.getIntent as ReturnType<typeof vi.fn>).mockImplementation((uid?: string) => (uid === OWNER ? ownerIntent : intent));
+    const portals = new PortalManager(bridge, store, new PuppetRegistry(bridge, store, "beeper.local"), OWNER, BRANDING);
+
+    await portals.getOrCreatePortal({ threadId: "t1", threadType: "user", senderId: "u1" });
+    expect(ownerIntent.join).toHaveBeenCalledWith("!room:x");
+  });
+
+  it("startup sweep joins the owner to every existing portal once", async () => {
+    store.insertPortal({ thread_id: "t1", thread_type: "user", room_id: "!a:x", name: "Alice" });
+    store.insertPortal({ thread_id: "g1", thread_type: "group", room_id: "!b:x", name: "Group" });
+    const { bridge, intent } = mockBridge();
+    const portals = new PortalManager(bridge, store, new PuppetRegistry(bridge, store, "beeper.local"), OWNER, BRANDING);
+
+    await portals.joinOwnerToExistingPortals();
+    expect(intent.join).toHaveBeenCalledWith("!a:x");
+    expect(intent.join).toHaveBeenCalledWith("!b:x");
+    await portals.joinOwnerToExistingPortals(); // already joined: no repeat calls
+    expect(intent.join).toHaveBeenCalledTimes(2);
+  });
 });
