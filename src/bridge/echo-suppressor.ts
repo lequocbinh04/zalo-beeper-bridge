@@ -97,6 +97,17 @@ export class EchoSuppressor {
     marker.expiresAt = Math.min(marker.expiresAt, Date.now() + TTL_MS);
   }
 
+  /**
+   * The send armed with `token` timed out but may still be delivered late (zca-js
+   * can't be cancelled): keep the marker blind for `ttlMs` more so that late echo
+   * is absorbed instead of posting as a duplicate. No-op if already consumed.
+   */
+  extendMedia(threadId: string, kind: EchoMediaKind, token: number, ttlMs: number): void {
+    const marker = this.pendingMedia.get(mediaKey(kind, threadId))?.find((e) => e.token === token);
+    if (!marker) return;
+    marker.expiresAt = Math.max(marker.expiresAt, Date.now() + ttlMs);
+  }
+
   /** Removes a pending media marker — call when a send FAILED so a real phone-sent
    * file isn't wrongly swallowed. Without a token the oldest marker is dropped. */
   cancelMedia(threadId: string, kind: EchoMediaKind, token?: number): void {

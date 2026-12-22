@@ -1,6 +1,6 @@
 // Fixtures mirror live shapes captured in Phase 1 (spike/raw-events.ndjson,
 // documented in plans/.../reports/phase-01-spike-findings.md), identifiers anonymized.
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { normalizeZaloMessage } from "../event-normalizer.ts";
 import type { RawZaloMessage } from "../types.ts";
 
@@ -114,8 +114,14 @@ describe("normalizeZaloMessage", () => {
 // Media shapes are DERIVED from zca-js send payloads (sendVideo/sendVoice msgInfo,
 // uploadAttachment file params), not captured live — these pin the tolerant parsing.
 describe("normalizeZaloMessage media kinds", () => {
+  // Normalization is pure: raw payload capture lives behind ZaloClient's debugLog sink
   beforeAll(() => {
-    vi.spyOn(console, "debug").mockImplementation(() => {}); // raw-payload capture logs
+    vi.spyOn(console, "debug").mockImplementation(() => {
+      throw new Error("normalizer must not log to the console");
+    });
+  });
+  afterAll(() => {
+    vi.mocked(console.debug).mockRestore();
   });
 
   const withContent = (msgType: string, content: unknown) =>

@@ -4,7 +4,8 @@ import { EventEmitter } from "node:events";
 import { Zalo, LoginQRCallbackEventType, ThreadType, type API } from "zca-js";
 import { emojiToZalo } from "./reaction-map.ts";
 import { loadCredentials, saveCredentials, clearCredentials } from "./credential-store.ts";
-import { normalizeZaloMessage } from "./event-normalizer.ts";
+import { ZaloUploadTimeoutError } from "./errors.ts";
+import { hasUnverifiedShape, normalizeZaloMessage } from "./event-normalizer.ts";
 import { ListenerManager } from "./listener-manager.ts";
 import { inspectRawFrame } from "./raw-frame-tap.ts";
 import { RateLimiter } from "./rate-limiter.ts";
@@ -87,7 +88,7 @@ export interface ZaloClientOptions {
   rateLimiter?: RateLimiter;
   /** Cap on a media upload (incl. Zalo's websocket confirmation); default 180s. */
   uploadTimeoutMs?: number;
-  /** Debug sink (logging.level=debug): unsupported payloads + unhandled ws frames, for live capture. */
+  /** Debug sink (logging.level=debug): unsupported/unverified-shape payloads + unhandled ws frames, for live capture. */
   debugLog?: (message: string, ...args: unknown[]) => void;
 }
 
@@ -254,7 +255,7 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
       const r = raw as unknown as RawZaloMessage;
       if (r?.data?.msgId != null && !this.firstLiveDelivery(`msg:${r.type}:${r.threadId}:${r.data.msgId}`)) return;
       const normalized = normalizeZaloMessage(r);
-      if (normalized?.content.kind === "unsupported") this.opts.debugLog?.("[zalo] unsupported message payload:", JSON.stringify(raw));
+      if (normalized && hasUnverifiedShape(normalized.content.kind)) this.opts.debugLog?.(`[zalo] ${normalized.content.kind} message payload:`, JSON.stringify(raw));
       if (normalized) this.emit("message", normalized);
     });
     // Recent messages (cmd 510/511): pushed around connect, and the reply to
@@ -356,7 +357,7 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
       }
       const normalized = normalizeZaloMessage(raw);
       if (!normalized) continue;
-      if (normalized.content.kind === "unsupported") this.opts.debugLog?.("[zalo] unsupported history payload:", JSON.stringify(raw));
+      if (hasUnverifiedShape(normalized.content.kind)) this.opts.debugLog?.(`[zalo] ${normalized.content.kind} history payload:`, JSON.stringify(raw));
       messages.push({ ...normalized, historical: true });
     }
     messages.sort((a, b) => a.timestamp - b.timestamp);
@@ -619,11 +620,16 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
     await this.rateLimiter.acquire();
     const api = this.api; // re-read AFTER the wait — logout mid-wait must not use a dead api
     if (!api) throw new Error("Not logged in");
+    this.assertShareable(api, filename, data.byteLength);
     onBeforeSend?.(); // AFTER the rate-limit wait — echo-suppression TTLs start at real send time
-    const res = await api.sendMessage(
-      { msg: caption, attachments: [{ data, filename, metadata: { totalSize: data.byteLength, width, height } }] },
-      threadId,
-      threadType === "group" ? ThreadType.Group : ThreadType.User,
+    // A large photo upload (or a gif's) can stall like any other — bound it
+    const res = await this.withUploadTimeout(
+      api.sendMessage(
+        { msg: caption, attachments: [{ data, filename, metadata: { totalSize: data.byteLength, width, height } }] },
+        threadId,
+        threadType === "group" ? ThreadType.Group : ThreadType.User,
+      ),
+      `sending ${filename}`,
     );
     const ids: string[] = [];
     if (res.message?.msgId != null) ids.push(String(res.message.msgId));
@@ -650,6 +656,9 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
     await this.rateLimiter.acquire();
     const api = this.api; // re-read AFTER the wait — logout mid-wait must not use a dead api
     if (!api) throw new Error("Not logged in");
+    // zca-js posts a file's caption BEFORE validating the file — reject a doomed
+    // attachment here, before anything reaches the thread
+    this.assertShareable(api, filename, data.byteLength);
     onBeforeSend?.(); // AFTER the rate-limit wait — echo-suppression TTLs start at real send time
     // The upload inside sendMessage waits on the listener's file_done event — bound it
     const res = await this.withUploadTimeout(
@@ -684,6 +693,7 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
     const api = this.api; // re-read AFTER the wait — logout mid-wait must not use a dead api
     if (!api) throw new Error("Not logged in");
     const zaloType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    this.assertShareable(api, filename, data.byteLength);
     const [uploaded] = await this.upload(api, [{ data, filename, metadata: { totalSize: data.byteLength } }], threadId, zaloType);
     const voiceUrl = uploaded?.fileUrl;
     if (!voiceUrl) throw new Error("Zalo upload returned no fileUrl for the voice note");
@@ -704,6 +714,7 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
     const api = this.api; // re-read AFTER the wait — logout mid-wait must not use a dead api
     if (!api) throw new Error("Not logged in");
     const zaloType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    this.assertShareable(api, video.filename, video.video.byteLength);
     const [videoUp, thumbUp] = await this.upload(
       api,
       [
@@ -749,12 +760,42 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
     return results as unknown as Array<UploadedAttachment | undefined>;
   }
 
+  /**
+   * The same extension/size rules zca-js applies (uploadAttachment, from the
+   * account's sharefile settings), checked up front so a rejected file fails
+   * before onBeforeSend arms markers or a caption is posted. Skipped when the
+   * settings aren't available — zca-js still enforces them itself.
+   */
+  private assertShareable(api: API, filename: string, size: number): void {
+    let sharefile: { restricted_ext_file?: string[]; max_size_share_file_v3?: number } | undefined;
+    try {
+      sharefile = api.getContext?.()?.settings?.features?.sharefile;
+    } catch {
+      return;
+    }
+    if (!sharefile) return;
+    const dot = filename.lastIndexOf(".");
+    const ext = dot === -1 ? "" : filename.slice(dot + 1).toLowerCase();
+    if (Array.isArray(sharefile.restricted_ext_file) && sharefile.restricted_ext_file.includes(ext)) {
+      throw new Error(`Zalo does not allow .${ext} files`);
+    }
+    const maxMb = sharefile.max_size_share_file_v3;
+    if (typeof maxMb === "number" && maxMb > 0 && size > maxMb * 1024 * 1024) {
+      throw new Error(`${filename} exceeds Zalo's ${maxMb}MB file limit`);
+    }
+  }
+
   private withUploadTimeout<T>(work: Promise<T>, what: string): Promise<T> {
     const ms = this.opts.uploadTimeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(
-        () => reject(new Error(`${what} timed out after ${Math.round(ms / 1000)}s — no upload confirmation from Zalo (is the listener connected?)`)),
+        () =>
+          reject(
+            new ZaloUploadTimeoutError(
+              `${what} timed out after ${Math.round(ms / 1000)}s — no upload confirmation from Zalo (is the listener connected?)`,
+            ),
+          ),
         ms,
       );
     });

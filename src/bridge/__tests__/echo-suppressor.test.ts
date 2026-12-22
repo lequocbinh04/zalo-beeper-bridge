@@ -191,6 +191,15 @@ describe("EchoSuppressor", () => {
       expect(echo.consumeMedia("t1", "file", "m-ok")).toBe(true);
     });
 
+    it("extendMedia keeps a timed-out send's marker blind through zca-js's late-delivery window", () => {
+      const echo = new EchoSuppressor();
+      const token = echo.expectMedia("t1", "file");
+      vi.advanceTimersByTime(180_000); // the upload timed out here
+      echo.extendMedia("t1", "file", token, 5 * 60_000);
+      vi.advanceTimersByTime(4 * 60_000); // past MEDIA_INFLIGHT_TTL_MS, inside the extension
+      expect(echo.consumeMedia("t1", "file", "m-late")).toBe(true);
+    });
+
     it("cancelMedia without a token drops the oldest marker", () => {
       const echo = new EchoSuppressor();
       echo.expectMedia("t1", "voice");

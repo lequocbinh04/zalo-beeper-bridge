@@ -70,17 +70,15 @@ function parseParams(params: unknown): Record<string, unknown> {
 /**
  * The media shapes below come from what zca-js SENDS (sendVideo/sendVoice msgInfo,
  * uploadAttachment file params) — receivers are expected to get the same fields,
- * but no live fixture confirms it yet. Log the raw payload so live testing can
- * capture the real shape (media messages only, so the volume stays low).
+ * but no live fixture confirms it yet. ZaloClient hands raw payloads of these kinds
+ * to its debugLog sink (logging.level=debug only: they carry unauthenticated CDN
+ * links, phone numbers and coordinates) so live testing can capture the real shape.
  */
-function logRawMedia(msgType: string, content: unknown): void {
-  let raw: string;
-  try {
-    raw = JSON.stringify(content);
-  } catch {
-    raw = String(content);
-  }
-  console.debug(`[zalo] raw ${msgType} content: ${raw.slice(0, 2000)}`);
+const UNVERIFIED_SHAPE_KINDS: ReadonlySet<ZaloContent["kind"]> = new Set(["video", "voice", "file", "gif", "link", "contact", "location", "unsupported"]);
+
+/** True for kinds whose raw payload is worth capturing at debug level. */
+export function hasUnverifiedShape(kind: ZaloContent["kind"]): boolean {
+  return UNVERIFIED_SHAPE_KINDS.has(kind);
 }
 
 /** lat/lng from the usual key spellings, at the top level or under a nested `location` object. */
@@ -109,7 +107,6 @@ function normalizeAttachment(msgType: string, c: AttachmentContent): ZaloContent
 
   // sendVideo msgInfo: {videoUrl, thumbUrl, duration(ms), width, height, fileSize, title}
   if (msgType.startsWith("chat.video")) {
-    logRawMedia(msgType, c);
     const url = href ?? str(p.videoUrl) ?? str(p.fileUrl);
     if (url) {
       return {
@@ -127,7 +124,6 @@ function normalizeAttachment(msgType: string, c: AttachmentContent): ZaloContent
 
   // sendVoice msgInfo: {voiceUrl, m4aUrl, fileSize} — no duration on the send side
   if (msgType === "chat.voice") {
-    logRawMedia(msgType, c);
     const url = href ?? str(p.m4aUrl) ?? str(p.voiceUrl);
     if (url) return { kind: "voice", url, durationMs: posNum(p.duration), size: posNum(p.fileSize, p.totalSize, p.size) };
   }
@@ -135,7 +131,6 @@ function normalizeAttachment(msgType: string, c: AttachmentContent): ZaloContent
   // share.file params mirror zca-js GroupTopicFileMessageParams.extra:
   // {fileSize, checksum, checksumSha, fileExt, fdata, fType}; title is the file name
   if (msgType === "share.file") {
-    logRawMedia(msgType, c);
     if (href) {
       const ext = str(p.fileExt)?.replace(/^\./, "");
       const name = title ?? str(p.fileName) ?? (ext ? `zalo-file.${ext}` : "zalo-file");
@@ -145,7 +140,6 @@ function normalizeAttachment(msgType: string, c: AttachmentContent): ZaloContent
 
   // sendMessage gif params: {fileName, totalSize, width, height, msg, thumb}
   if (msgType === "chat.gif") {
-    logRawMedia(msgType, c);
     const url = href ?? str(p.url) ?? str(p.gifUrl);
     if (url) {
       return {
@@ -162,7 +156,6 @@ function normalizeAttachment(msgType: string, c: AttachmentContent): ZaloContent
   // chat.location.new: no zca-js sender exists to derive the shape from, so look for
   // coordinates wherever they plausibly live; unidentifiable payloads degrade to a link.
   if (msgType.includes("location")) {
-    logRawMedia(msgType, c);
     const coords = coordsFrom(p) ?? coordsFrom(c) ?? coordsFromUrl(href);
     if (coords) return { kind: "location", ...coords, title, description };
   }
@@ -175,7 +168,6 @@ function normalizeAttachment(msgType: string, c: AttachmentContent): ZaloContent
     const rawUid = p.contactUid ?? p.contactUID; // uids may arrive as numbers
     const uid = typeof rawUid === "number" ? String(rawUid) : str(rawUid);
     if (uid || /user|contact/i.test(action)) {
-      logRawMedia(msgType, c);
       return { kind: "contact", name: title, uid, phone: str(p.phone) ?? str(p.phoneNumber) };
     }
   }

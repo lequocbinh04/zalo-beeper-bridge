@@ -61,6 +61,9 @@ const transcoder = new Transcoder({
   ffmpegPath: config.media.ffmpegPath,
   ffprobePath: config.media.ffprobePath,
   timeoutMs: config.media.transcodeTimeoutMs,
+  maxVideoSeconds: config.media.maxVideoDurationSec,
+  // converted output must respect the same cap as any other bridged media
+  maxOutputBytes: config.bridge.mediaMaxBytes,
 });
 
 // End-to-bridge encryption (opt-in, docs/e2ee-design.md). Created before the bridge so

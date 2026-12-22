@@ -76,6 +76,32 @@ describe("old_messages (connect replay / requestOldMessages reply)", () => {
   });
 });
 
+describe("raw payload capture (debug only)", () => {
+  const voiceMsg = {
+    ...userMsg("7", 7000),
+    data: { ...userMsg("7", 7000).data, msgType: "chat.voice", content: { href: "https://voice.zdn.vn/secret.m4a", params: "{}" } },
+  };
+
+  it("hands unverified media payloads to the debugLog sink", () => {
+    const debugLog = vi.fn();
+    const { listener } = setup({ debugLog });
+    listener.emit("message", voiceMsg);
+    expect(debugLog.mock.calls.some((c) => String(c[0]).includes("voice message payload"))).toBe(true);
+  });
+
+  it("never writes them to the console when debug logging is off (CDN links, phones, GPS)", () => {
+    const debug = vi.spyOn(console, "debug").mockImplementation(() => {});
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const { listener, messages } = setup(); // no debugLog sink
+    listener.emit("message", voiceMsg);
+    expect(messages[0]?.content.kind).toBe("voice");
+    const printed = [...debug.mock.calls, ...log.mock.calls].map((c) => c.join(" "));
+    expect(printed.some((line) => line.includes("secret.m4a"))).toBe(false);
+    debug.mockRestore();
+    log.mockRestore();
+  });
+});
+
 describe("requestOldMessagesPage", () => {
   it("sends a rate-limited request and receives the reply instead of the 'history' event", async () => {
     const { client, listener, limiter, history } = setup();

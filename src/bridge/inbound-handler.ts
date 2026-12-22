@@ -97,9 +97,12 @@ export class InboundHandler {
     // Our own send echoed back by selfListen → already visible in Beeper, don't repost.
     // The echo's own msgId makes the match exact: a phone-typed message with the same
     // short text carries a DIFFERENT msgId and must not be swallowed as an echo.
-    const isTextEcho = msg.isSelf && msg.content.kind === "text" && this.deps.echo.consume(msg.threadId, msg.content.text, msg.msgId);
+    // History (sync, reconnect replay) is never an echo of an in-flight send — an old
+    // self-sent "ok" or photo must not consume the marker the real echo needs.
+    const maybeEcho = msg.isSelf && !msg.historical;
+    const isTextEcho = maybeEcho && msg.content.kind === "text" && this.deps.echo.consume(msg.threadId, msg.content.text, msg.msgId);
     // Media echoes (photo/gif, voice, video, file) consume the marker of the matching kind
-    const echoKind = msg.isSelf ? echoKindForContent(msg.content.kind) : null;
+    const echoKind = maybeEcho ? echoKindForContent(msg.content.kind) : null;
     const isMediaEcho = echoKind !== null && this.deps.echo.consumeMedia(msg.threadId, echoKind, msg.msgId);
     if (isTextEcho || isMediaEcho) {
       // The echo carries the cliMsgId our send response lacked (needed for recall)

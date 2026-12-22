@@ -400,7 +400,9 @@ export async function bridgeInboundVoice(
   const srcExt = extForMime(srcMime, "m4a");
   let durationMs = voice.durationMs;
   if (!durationMs) durationMs = (await tc.probe(fetched.buffer, srcExt))?.durationMs;
-  const ogg = await tc.toOggOpus(fetched.buffer, srcExt);
+  // Past the voice cap ffmpeg would silently truncate (-t): keep the whole original instead
+  const tooLong = durationMs !== undefined && durationMs > tc.maxVoiceSeconds * 1000;
+  const ogg = tooLong ? null : await tc.toOggOpus(fetched.buffer, srcExt);
   const audio = ogg ?? fetched.buffer;
   const mimetype = ogg ? "audio/ogg" : srcMime;
   const filename = `zalo-voice.${ogg ? "ogg" : srcExt}`;
@@ -408,8 +410,8 @@ export async function bridgeInboundVoice(
   const duration = durationMs ? Math.round(durationMs) : undefined;
   const content: Record<string, unknown> = {
     msgtype: "m.audio",
-    body: "Voice message",
-    filename,
+    // body === filename: a differing body would be an MSC2530 caption, shown under every voice note
+    body: filename,
     ...mediaRef(media),
     info: { mimetype, size: audio.byteLength, ...(duration ? { duration } : {}) },
     "org.matrix.msc1767.audio": duration ? { duration } : {},

@@ -6,6 +6,10 @@
 // resolves to null so callers can fall back to the original file instead of
 // dropping the message. Work happens in a private temp dir (ffmpeg needs seekable
 // files for MP4 in/out) that is always removed afterwards.
+//
+// Inputs are contact-controlled (a tiny file can decode to hours of audio), so every
+// conversion is bounded three ways: a duration cap (-t), an output size cap (-fs,
+// re-checked afterwards), and a small concurrency limit across all runs.
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -18,6 +22,14 @@ export interface TranscoderOptions {
   timeoutMs?: number;
   /** Parent dir for per-run scratch dirs (default os.tmpdir()); tests isolate it. */
   tmpRoot?: string;
+  /** Output size cap in bytes (mirrors bridge.mediaMaxBytes); larger output is rejected. */
+  maxOutputBytes?: number;
+  /** Longest voice note converted, in seconds (default 15 min). */
+  maxVoiceSeconds?: number;
+  /** Longest video converted, in seconds (default 10 min). */
+  maxVideoSeconds?: number;
+  /** ffmpeg/ffprobe processes allowed at once (default 2); further runs queue. */
+  maxConcurrent?: number;
 }
 
 export interface MediaProbe {
@@ -31,6 +43,10 @@ export interface MediaProbe {
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
+const DEFAULT_MAX_VOICE_SECONDS = 15 * 60;
+const DEFAULT_MAX_VIDEO_SECONDS = 10 * 60;
+const DEFAULT_MAX_CONCURRENT = 2;
 // ffprobe JSON for a single file is a few KB; the cap only guards against a
 // pathological container listing thousands of streams.
 const PROBE_MAX_BUFFER = 4 * 1024 * 1024;
@@ -69,15 +85,26 @@ export class Transcoder {
   private readonly ffprobePath: string;
   private readonly timeoutMs: number;
   private readonly tmpRoot: string;
+  private readonly maxOutputBytes: number;
+  private readonly maxConcurrent: number;
+  /** Callers skip conversion (and send the original) for media longer than these. */
+  readonly maxVoiceSeconds: number;
+  readonly maxVideoSeconds: number;
   // Missing-binary warnings are logged once per binary — a bridge without ffmpeg
   // would otherwise warn on every voice note for months.
   private readonly warnedMissing = new Set<string>();
+  private running = 0;
+  private readonly waiting: Array<() => void> = [];
 
   constructor(opts: TranscoderOptions = {}) {
     this.ffmpegPath = opts.ffmpegPath || "ffmpeg";
     this.ffprobePath = opts.ffprobePath || "ffprobe";
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.tmpRoot = opts.tmpRoot ?? os.tmpdir();
+    this.maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+    this.maxVoiceSeconds = opts.maxVoiceSeconds ?? DEFAULT_MAX_VOICE_SECONDS;
+    this.maxVideoSeconds = opts.maxVideoSeconds ?? DEFAULT_MAX_VIDEO_SECONDS;
+    this.maxConcurrent = Math.max(1, opts.maxConcurrent ?? DEFAULT_MAX_CONCURRENT);
   }
 
   /** Duration/dimensions/codecs of a media buffer, or null when ffprobe is unavailable or fails. */
@@ -99,12 +126,12 @@ export class Transcoder {
 
   /** Zalo voice (AAC/M4A) → OGG/Opus mono, the format Beeper's voice-note player expects. */
   async toOggOpus(input: Buffer, ext: string): Promise<Buffer | null> {
-    return this.convert(input, ext, "ogg", ["-vn", "-c:a", "libopus", "-b:a", "32k", "-ac", "1", "-ar", "48000", "-application", "voip"]);
+    return this.convert(input, ext, "ogg", ["-vn", "-c:a", "libopus", "-b:a", "32k", "-ac", "1", "-ar", "48000", "-application", "voip"], this.maxVoiceSeconds);
   }
 
   /** Beeper voice (usually OGG/Opus) → AAC in an M4A container, what Zalo's sendVoice plays. */
   async toM4aAac(input: Buffer, ext: string): Promise<Buffer | null> {
-    return this.convert(input, ext, "m4a", ["-vn", "-c:a", "aac", "-b:a", "64k", "-ac", "1", "-ar", "44100", "-movflags", "+faststart"]);
+    return this.convert(input, ext, "m4a", ["-vn", "-c:a", "aac", "-b:a", "64k", "-ac", "1", "-ar", "44100", "-movflags", "+faststart"], this.maxVoiceSeconds);
   }
 
   /** Any video → H.264/AAC MP4 (yuv420p, even dimensions, faststart) — the only video Zalo plays inline. */
@@ -119,7 +146,7 @@ export class Transcoder {
       "-c:a", "aac",
       "-b:a", "128k",
       "-movflags", "+faststart",
-    ]);
+    ], this.maxVideoSeconds);
   }
 
   /** A representative JPEG frame (max 720px wide) for a video thumbnail. */
@@ -129,21 +156,58 @@ export class Transcoder {
     return this.convert(input, ext, "jpg", ["-vf", "thumbnail,scale='min(720,iw)':-2", "-frames:v", "1", "-q:v", "3"]);
   }
 
-  private async convert(input: Buffer, inExt: string, outExt: string, args: string[]): Promise<Buffer | null> {
+  private async convert(input: Buffer, inExt: string, outExt: string, args: string[], maxSeconds?: number): Promise<Buffer | null> {
     return this.withTempDir(async (dir) => {
       const inPath = path.join(dir, `in.${safeExt(inExt)}`);
       const outPath = path.join(dir, `out.${outExt}`);
       await fs.writeFile(inPath, input);
-      const ok = await this.run(this.ffmpegPath, ["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i", inPath, ...args, outPath]);
+      const limits = [
+        // -t bounds CPU on media that decodes to hours; -fs stops writing at the cap
+        ...(maxSeconds ? ["-t", String(maxSeconds)] : []),
+        "-fs", String(this.maxOutputBytes),
+      ];
+      const ok = await this.run(this.ffmpegPath, ["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i", inPath, ...args, ...limits, outPath]);
       if (ok === null) return null;
       const out = await fs.readFile(outPath).catch(() => null);
       // ffmpeg can exit 0 yet write nothing (e.g. no decodable stream)
-      return out && out.byteLength > 0 ? out : null;
+      if (!out || out.byteLength === 0) return null;
+      // -fs truncates rather than fails: output at the cap is cut off (and likely
+      // unplayable) — reject it so callers keep the original, which fit the cap
+      if (out.byteLength >= this.maxOutputBytes) {
+        console.warn(`[transcode] ${outExt} output hit the ${this.maxOutputBytes}-byte cap — keeping the original`);
+        return null;
+      }
+      return out;
     });
   }
 
-  /** Runs a binary without a shell; resolves stdout, or null on any failure (logged). */
-  private run(bin: string, args: string[]): Promise<string | null> {
+  /** Runs a binary without a shell, at most maxConcurrent at a time; resolves stdout,
+   * or null on any failure (logged). The timeout covers the run, not the queue wait. */
+  private async run(bin: string, args: string[]): Promise<string | null> {
+    await this.acquireSlot();
+    try {
+      return await this.exec(bin, args);
+    } finally {
+      this.releaseSlot();
+    }
+  }
+
+  private async acquireSlot(): Promise<void> {
+    if (this.running < this.maxConcurrent) {
+      this.running++;
+      return;
+    }
+    // releaseSlot hands its slot straight to us (running stays constant)
+    await new Promise<void>((resolve) => this.waiting.push(resolve));
+  }
+
+  private releaseSlot(): void {
+    const next = this.waiting.shift();
+    if (next) next();
+    else this.running--;
+  }
+
+  private exec(bin: string, args: string[]): Promise<string | null> {
     return new Promise((resolve) => {
       execFile(
         bin,

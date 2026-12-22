@@ -161,10 +161,99 @@ describe.skipIf(!HAS_FFMPEG)("Transcoder with real ffmpeg", () => {
     warn.mockRestore();
   });
 
+  it("caps converted voice duration with -t (a long input is cut, not decoded for hours)", async () => {
+    const threePath = path.join(dir, "three.m4a");
+    execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "aac", threePath]);
+    const threeSec = fs.readFileSync(threePath);
+    const capped = new Transcoder({ maxVoiceSeconds: 1 });
+    const ogg = await capped.toOggOpus(threeSec, "m4a");
+    const probe = await capped.probe(ogg!, "ogg");
+    expect(probe?.durationMs).toBeGreaterThan(800);
+    expect(probe?.durationMs).toBeLessThan(1500);
+  });
+
   it("kills a run that exceeds the timeout", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const slow = new Transcoder({ timeoutMs: 1 });
     expect(await slow.toH264Mp4(mpeg4Avi, "avi")).toBeNull();
     warn.mockRestore();
+  });
+});
+
+// A stand-in ffmpeg (POSIX sh) that records its arguments and timing, then writes
+// FAKE_BYTES bytes to the output path (the last argument) — exercises the limits
+// and the concurrency gate without real decoding.
+describe.skipIf(process.platform === "win32")("Transcoder limits (fake ffmpeg)", () => {
+  let dir: string;
+  let fakeFfmpeg: string;
+  let log: string;
+
+  beforeAll(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "transcode-fake-"));
+    log = path.join(dir, "calls.log");
+    fakeFfmpeg = path.join(dir, "ffmpeg");
+    fs.writeFileSync(
+      fakeFfmpeg,
+      [
+        "#!/bin/sh",
+        'echo "start $*" >> "$FAKE_LOG"',
+        'sleep "${FAKE_SLEEP:-0}"',
+        'for last; do :; done',
+        'head -c "${FAKE_BYTES:-10}" /dev/zero > "$last"',
+        'echo "end" >> "$FAKE_LOG"',
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+  });
+
+  afterAll(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    delete process.env.FAKE_LOG;
+    delete process.env.FAKE_SLEEP;
+    delete process.env.FAKE_BYTES;
+  });
+
+  function freshLog(): void {
+    fs.writeFileSync(log, "");
+    process.env.FAKE_LOG = log;
+  }
+
+  it("passes -t (voice/video caps) and -fs (output cap) to every conversion", async () => {
+    freshLog();
+    process.env.FAKE_SLEEP = "0";
+    process.env.FAKE_BYTES = "10";
+    const tc = new Transcoder({ ffmpegPath: fakeFfmpeg, tmpRoot: dir, maxOutputBytes: 5000, maxVoiceSeconds: 900, maxVideoSeconds: 600 });
+    expect(await tc.toOggOpus(Buffer.from("x"), "m4a")).toEqual(Buffer.alloc(10));
+    await tc.toH264Mp4(Buffer.from("x"), "mov");
+    const starts = fs.readFileSync(log, "utf8").split("\n").filter((l) => l.startsWith("start"));
+    expect(starts[0]).toMatch(/ -t 900 -fs 5000 \S+out\.ogg$/);
+    expect(starts[1]).toMatch(/ -t 600 -fs 5000 \S+out\.mp4$/);
+  });
+
+  it("rejects output that reaches the size cap (keeps the original instead)", async () => {
+    freshLog();
+    process.env.FAKE_SLEEP = "0";
+    process.env.FAKE_BYTES = "64";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const tc = new Transcoder({ ffmpegPath: fakeFfmpeg, tmpRoot: dir, maxOutputBytes: 64 });
+    expect(await tc.toOggOpus(Buffer.from("x"), "m4a")).toBeNull();
+    expect(warn.mock.calls.some((c) => String(c[0]).includes("cap"))).toBe(true);
+    warn.mockRestore();
+  });
+
+  it("runs at most maxConcurrent ffmpeg processes at once; the rest queue", async () => {
+    freshLog();
+    process.env.FAKE_SLEEP = "0.2";
+    process.env.FAKE_BYTES = "10";
+    const tc = new Transcoder({ ffmpegPath: fakeFfmpeg, tmpRoot: dir, maxConcurrent: 2 });
+    const results = await Promise.all([1, 2, 3, 4, 5].map(() => tc.toOggOpus(Buffer.from("x"), "m4a")));
+    expect(results.every((r) => r?.byteLength === 10)).toBe(true);
+    let running = 0;
+    let peak = 0;
+    for (const line of fs.readFileSync(log, "utf8").split("\n")) {
+      if (line.startsWith("start")) peak = Math.max(peak, ++running);
+      else if (line === "end") running--;
+    }
+    expect(peak).toBe(2);
   });
 });

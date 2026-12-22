@@ -33,7 +33,9 @@ const configSchema = z.object({
     ffmpegPath: z.string().min(1).default("ffmpeg"),
     ffprobePath: z.string().min(1).default("ffprobe"),
     transcodeTimeoutMs: z.number().int().positive().default(120_000),
-  }).default({ ffmpegPath: "ffmpeg", ffprobePath: "ffprobe", transcodeTimeoutMs: 120_000 }),
+    // Longer videos are sent as-is (or as a file) instead of being re-encoded
+    maxVideoDurationSec: z.number().int().positive().default(600),
+  }).default({ ffmpegPath: "ffmpeg", ffprobePath: "ffprobe", transcodeTimeoutMs: 120_000, maxVideoDurationSec: 600 }),
   // How the bridge presents itself as a network in Beeper (bot name + logo + chat network chip)
   network: z.object({
     name: z.string().min(1).default("Zalo"),
