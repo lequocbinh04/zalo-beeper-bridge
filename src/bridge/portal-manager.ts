@@ -1,8 +1,9 @@
 // Zalo thread → Matrix portal room, created on first message.
 // Creation is serialized per-thread with an in-flight promise map so concurrent
 // messages from a new thread cannot provision duplicate rooms.
-import type { Bridge } from "matrix-appservice-bridge";
+import type { Bridge, Intent } from "matrix-appservice-bridge";
 import { tagPortalNetwork, type NetworkBranding } from "../matrix/network-branding.ts";
+import { ROOM_FEATURES_EVENT_TYPE, roomFeaturesInitialState, roomFeaturesStateKeys, type RoomFeatures } from "../matrix/room-features.ts";
 import type { MappingStore, PortalRow } from "./mapping-store.ts";
 import type { PuppetRegistry } from "./puppet-registry.ts";
 import type { ZaloThreadType } from "../zalo/types.ts";
@@ -23,6 +24,11 @@ export const OWNER_JOIN_RETRY_MS = 60_000;
 export interface PortalManagerOptions {
   /** `e2ee.enabled`: create new portals encrypted, with the bridge bot as a member. */
   encryption?: boolean;
+  /**
+   * `com.beeper.room_features` content for a portal of this thread type
+   * (matrix/room-features.ts). Omitted: no room features are published.
+   */
+  roomFeatures?: (threadType: ZaloThreadType) => RoomFeatures;
 }
 
 /**
@@ -54,6 +60,10 @@ export class PortalManager {
   private readonly ownerJoinFailedAt = new Map<string, number>();
   /** "roomId|ghostMxid" pairs whose join + room profile were ensured this run */
   private readonly ghostJoined = new Set<string>();
+  /** roomId → features id that failed to publish there this run (retried next start, not every pass) */
+  private readonly featuresFailed = new Map<string, string>();
+  /** Tail of the room-features refresh passes, which run one at a time */
+  private featuresRefresh: Promise<void> = Promise.resolve();
 
   constructor(bridge: Bridge, store: MappingStore, puppets: PuppetRegistry, ownerUserId: string, branding: NetworkBranding, options: PortalManagerOptions = {}) {
     this.bridge = bridge;
@@ -72,6 +82,58 @@ export class PortalManager {
       const intent = portal.thread_type === "user" ? this.puppets.intentFor(portal.thread_id) : this.bridge.getIntent();
       await tagPortalNetwork(intent, portal.room_id, portal.thread_id, portal.name ?? this.branding.name, portal.thread_type, this.branding, botMxid);
     }
+  }
+
+  /**
+   * Publish `com.beeper.room_features` in every existing portal whose last published
+   * features id differs from the current one: portals from before room features existed,
+   * or after the declared capabilities changed. Unchanged portals cost no request (the
+   * id is stored per portal, like bridgev2's CapState). Same intent rules as
+   * rebrandExistingPortals. Passes run one at a time, so the startup pass and the one
+   * after the Zalo login (which can lower max_size) never send to a room twice.
+   */
+  async refreshRoomFeatures(): Promise<void> {
+    const build = this.options.roomFeatures;
+    if (!build) return;
+    const pass = this.featuresRefresh.then(() => this.refreshRoomFeaturesPass(build));
+    this.featuresRefresh = pass.catch(() => undefined);
+    return pass;
+  }
+
+  private async refreshRoomFeaturesPass(build: (threadType: ZaloThreadType) => RoomFeatures): Promise<void> {
+    const byType = new Map<ZaloThreadType, RoomFeatures>();
+    let published = 0;
+    for (const portal of this.store.getAllPortals()) {
+      let features = byType.get(portal.thread_type);
+      if (!features) {
+        features = build(portal.thread_type);
+        byType.set(portal.thread_type, features);
+      }
+      if (this.store.getRoomFeaturesId(portal.room_id) === features.id) continue;
+      if (this.featuresFailed.get(portal.room_id) === features.id) continue;
+      const intent = portal.thread_type === "user" ? this.puppets.intentFor(portal.thread_id) : this.bridge.getIntent();
+      if (await this.sendRoomFeatures(intent, portal.room_id, features)) {
+        this.store.setRoomFeaturesId(portal.room_id, features.id);
+        this.featuresFailed.delete(portal.room_id);
+        published++;
+      } else {
+        this.featuresFailed.set(portal.room_id, features.id);
+      }
+    }
+    if (published) console.log(`[bridge] published ${ROOM_FEATURES_EVENT_TYPE} in ${published} portal(s)`);
+  }
+
+  /** True when the event went out under every state key. */
+  private async sendRoomFeatures(intent: Intent, roomId: string, features: RoomFeatures): Promise<boolean> {
+    for (const key of roomFeaturesStateKeys(this.branding.stateKey)) {
+      try {
+        await intent.sendStateEvent(roomId, ROOM_FEATURES_EVENT_TYPE, key, features);
+      } catch (err) {
+        console.warn(`${ROOM_FEATURES_EVENT_TYPE} state (${key}) failed for ${roomId}:`, (err as Error).message);
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
@@ -161,8 +223,14 @@ export class PortalManager {
   private async createPortal(ctx: PortalContext): Promise<PortalRow> {
     let row: PortalRow;
     const botMxid = this.bridge.getBot().getUserId();
-    // Encryption is only added when enabled, so the unencrypted path stays byte-identical.
-    const encrypted = this.options.encryption ? { initial_state: encryptedPortalInitialState(botMxid) } : {};
+    // Room features go in at creation (as in bridgev2), set by the room creator, so
+    // Beeper's composer has them from the first message. Encryption only when enabled.
+    const features = this.options.roomFeatures?.(ctx.threadType);
+    const initialState = [
+      ...(this.options.encryption ? encryptedPortalInitialState(botMxid) : []),
+      ...(features ? roomFeaturesInitialState(features, this.branding.stateKey) : []),
+    ];
+    const withInitialState = initialState.length ? { initial_state: initialState } : {};
     if (ctx.threadType === "user") {
       // DM portal: created BY the ghost so Beeper renders it as a direct chat
       const ghostIntent = await this.puppets.ensurePuppet(ctx.senderId, ctx.senderName);
@@ -173,7 +241,7 @@ export class PortalManager {
           is_direct: true,
           preset: "trusted_private_chat",
           name: ctx.senderName,
-          ...encrypted,
+          ...withInitialState,
         },
       });
       row = { thread_id: ctx.threadId, thread_type: "user", room_id, name: ctx.senderName ?? null };
@@ -192,12 +260,13 @@ export class PortalManager {
           invite: [this.ownerUserId],
           preset: "private_chat",
           name: groupName,
-          ...encrypted,
+          ...withInitialState,
         },
       });
       row = { thread_id: ctx.threadId, thread_type: "group", room_id, name: groupName };
     }
     this.store.insertPortal(row);
+    if (features) this.store.setRoomFeaturesId(row.room_id, features.id);
     // Network state must be sent by the room creator (ghost for DM, bot for group)
     const brandIntent = ctx.threadType === "user" ? this.puppets.intentFor(ctx.senderId) : this.bridge.getIntent();
     await tagPortalNetwork(brandIntent, row.room_id, row.thread_id, row.name ?? this.branding.name, row.thread_type, this.branding, botMxid);

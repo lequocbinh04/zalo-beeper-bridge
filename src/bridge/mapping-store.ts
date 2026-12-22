@@ -57,6 +57,7 @@ export class MappingStore {
     this.restrictPerms(`${dbPath}-shm`);
     this.migrate();
     this.migrateRecallAndHistory();
+    this.migrateRoomFeatures();
   }
 
   /** Conversation metadata (who talks to whom, rooms) is sensitive — SQLite
@@ -113,6 +114,20 @@ export class MappingStore {
         CREATE INDEX IF NOT EXISTS message_room_idx ON message (room_id);
       `);
     })();
+  }
+
+  /**
+   * portal_room_features: the com.beeper.room_features id last published per portal
+   * (bridgev2's CapState.ID), so startup re-sends only when the declared features
+   * changed. Idempotent like migrateRecallAndHistory.
+   */
+  private migrateRoomFeatures(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS portal_room_features (
+        room_id     TEXT PRIMARY KEY,
+        features_id TEXT NOT NULL
+      );
+    `);
   }
 
   private migrateV1(): void {
@@ -362,6 +377,18 @@ export class MappingStore {
       )
       .get(roomId) as { oldest: number | null } | undefined;
     return row?.oldest ?? null;
+  }
+
+  /** Id of the room features last published in this portal, null if never. */
+  getRoomFeaturesId(roomId: string): string | null {
+    const row = this.db.prepare("SELECT features_id FROM portal_room_features WHERE room_id = ?").get(roomId) as
+      | { features_id: string }
+      | undefined;
+    return row?.features_id ?? null;
+  }
+
+  setRoomFeaturesId(roomId: string, featuresId: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO portal_room_features (room_id, features_id) VALUES (?, ?)").run(roomId, featuresId);
   }
 
   close(): void {

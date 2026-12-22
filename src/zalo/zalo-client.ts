@@ -250,6 +250,17 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
     return this.api?.getOwnId() ?? null;
   }
 
+  /** Zalo's per-file upload limit for this account in bytes (sharefile.max_size_share_file_v3); null until logged in. */
+  get maxShareFileBytes(): number | null {
+    let maxMb: unknown;
+    try {
+      maxMb = (this.api?.getContext?.()?.settings?.features?.sharefile as { max_size_share_file_v3?: unknown } | undefined)?.max_size_share_file_v3;
+    } catch {
+      return null;
+    }
+    return typeof maxMb === "number" && maxMb > 0 ? maxMb * 1024 * 1024 : null;
+  }
+
   get status(): { loggedIn: boolean; ownId: string | null; listener: ListenerState; uptimeMs: number } {
     return { loggedIn: this.isLoggedIn, ownId: this.ownId, listener: this.listenerState, uptimeMs: Date.now() - this.startedAt };
   }

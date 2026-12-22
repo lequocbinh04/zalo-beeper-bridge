@@ -22,6 +22,7 @@ import { BridgeCrypto } from "./matrix/e2ee/bridge-crypto.ts";
 import { installSendEncryption } from "./matrix/e2ee/outgoing.ts";
 import type { RoomEncryptionCheck } from "./matrix/e2ee/room-media.ts";
 import { ensureNetworkIdentity } from "./matrix/network-branding.ts";
+import { buildRoomFeatures } from "./matrix/room-features.ts";
 import { ZaloClient } from "./zalo/zalo-client.ts";
 
 const config = loadConfig();
@@ -164,7 +165,12 @@ const historical = new HistoricalSender({
   ownerClient: () => bridge.getIntent(config.matrix.owner).matrixClient as unknown as RawMatrixClient,
   unreadThresholdMs: config.backfill.unreadHoursThreshold * 3600_000,
 });
-const portals = new PortalManager(bridge, store, puppets, config.matrix.owner, branding, { encryption: config.e2ee.enabled });
+const portals = new PortalManager(bridge, store, puppets, config.matrix.owner, branding, {
+  encryption: config.e2ee.enabled,
+  // com.beeper.room_features: what Beeper's composer offers (stickers, GIFs, voice, reactions…)
+  roomFeatures: (threadType) =>
+    buildRoomFeatures(threadType, { mediaMaxBytes: config.bridge.mediaMaxBytes, zaloMaxFileBytes: zalo.maxShareFileBytes }),
+});
 const inbound = new InboundHandler({
   bridge,
   store,
@@ -257,6 +263,9 @@ zalo.logout = () => {
 zalo.on("connected", () => {
   console.log("[zalo] listener connected");
   void zaloState.publishIfChanged();
+  // Logged in: Zalo's upload limit is known now and can lower the room features' max_size
+  // (a no-op pass, without requests, when nothing changed)
+  void portals.refreshRoomFeatures().catch((err) => console.warn("room features refresh failed:", err));
 });
 zalo.on("reconnecting", (attempt, delayMs) => {
   console.warn(`[zalo] listener reconnecting (attempt ${attempt}, in ${delayMs}ms)`);
@@ -316,8 +325,13 @@ if (e2ee) {
   }
 }
 await ensureNetworkIdentity(bridge, branding);
-// Backfill the network chip on portals created before branding existed
-void portals.rebrandExistingPortals().catch((err) => console.warn("portal rebrand failed:", err));
+// Backfill the network chip on portals created before branding existed, then the room
+// features (composer capabilities). One after the other, to stay gentle on hungryserv.
+void portals
+  .rebrandExistingPortals()
+  .catch((err) => console.warn("portal rebrand failed:", err))
+  .then(() => portals.refreshRoomFeatures())
+  .catch((err) => console.warn("room features refresh failed:", err));
 void portals.joinOwnerToExistingPortals().catch((err) => console.warn("owner portal join sweep failed:", err));
 
 // Silent cookie re-login at startup; QR (via 'login' command) when absent/expired

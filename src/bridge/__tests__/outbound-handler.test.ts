@@ -424,6 +424,18 @@ describe("OutboundHandler video", () => {
     expect(echo.expectMedia).toHaveBeenCalledWith("t1", "file");
   });
 
+  it("sends an image/gif m.video (fi.mau.gif) as a native Zalo GIF, not a transcoded clip", async () => {
+    const { deps, echo, zalo, transcoder } = makeDeps();
+    zalo.sendImage = armingSend(["m-gif"]);
+    await drained(deps).handle(
+      ownerEvent({ msgtype: "m.video", body: "party", url: "mxc://beeper.local/g", info: { mimetype: "image/gif", "fi.mau.gif": true } }),
+    );
+    expect(transcoder.toH264Mp4).not.toHaveBeenCalled();
+    expect(zalo.sendVideo).not.toHaveBeenCalled();
+    expect(zalo.sendImage).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "image.gif", 0, 0, "", expect.any(Function));
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "image");
+  });
+
   it("falls back to a file send when no thumbnail can be produced", async () => {
     const { deps, zalo } = makeDeps(); // no ffprobe → trusts video/mp4; no ffmpeg → no frame
     zalo.sendFile = armingSend();

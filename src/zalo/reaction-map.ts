@@ -79,6 +79,15 @@ const ZALO_TO_EMOJI: Record<string, string> = {
   [Reactions.BEER]: "🍺",
 };
 
+/**
+ * Emoji that reach Zalo as their own reaction rather than the HEART fallback: the
+ * portals' allowed_reactions. Each is listed once, fully qualified: "❤" (no U+FE0F)
+ * is still accepted by emojiToZalo but clients send "❤️".
+ */
+export const NATIVE_REACTION_EMOJI: readonly string[] = Object.keys(EMOJI_TO_ZALO).filter(
+  (emoji) => emoji.endsWith("\uFE0F") || !(`${emoji}\uFE0F` in EMOJI_TO_ZALO),
+);
+
 export function emojiToZalo(emoji: string): Reactions {
   return EMOJI_TO_ZALO[emoji] ?? Reactions.HEART;
 }

@@ -270,7 +270,11 @@ export class OutboundHandler {
     if (content.msgtype === "m.image" || content.msgtype === "m.video" || content.msgtype === "m.file" || content.msgtype === "m.audio") {
       const source = mediaSource(content as Record<string, unknown>);
       if (source) {
-        await this.handleMedia(event, portal, content.msgtype, source, content as MatrixMediaContent);
+        // A GIF (fi.mau.gif) can arrive as m.video still in image/gif form: the image path
+        // posts it as a native animated Zalo GIF, where the video path would make an MP4 clip
+        const mime = (content as MatrixMediaContent).info?.mimetype?.split(";")[0]?.trim().toLowerCase();
+        const msgtype = content.msgtype === "m.video" && mime === "image/gif" ? "m.image" : content.msgtype;
+        await this.handleMedia(event, portal, msgtype, source, content as MatrixMediaContent);
         return;
       }
     }
