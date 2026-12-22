@@ -17,6 +17,9 @@ export interface BotCommandContext {
   ownerUserId: string;
   /** Conversation sync (pinned + top groups); returns a summary message. */
   runSync?: () => Promise<string>;
+  /** History synced from the phone (`history [days]`, undefined = default); progress
+   * goes to `report`, the result is the final summary. */
+  runHistory?: (days: number | undefined, report: (text: string) => Promise<void>) => Promise<string>;
   /** E2EE on: the login QR goes up as an encrypted attachment when the management
    * room is encrypted (BridgeCrypto.isRoomEncrypted). Unset = E2EE off. */
   isRoomEncrypted?: RoomEncryptionCheck;
@@ -150,7 +153,7 @@ export async function botCommandsIdle(): Promise<void> {
   while (inFlightCommands.size > 0) await Promise.allSettled([...inFlightCommands]);
 }
 
-async function runCommand(ctx: BotCommandContext, botUserId: string, roomId: string, command: string): Promise<void> {
+async function runCommand(ctx: BotCommandContext, botUserId: string, roomId: string, command: string, args: string[] = []): Promise<void> {
   const intent = ctx.bridge.getIntent();
   switch (command) {
     case "ping":
@@ -197,10 +200,32 @@ async function runCommand(ctx: BotCommandContext, botUserId: string, roomId: str
       await intent.sendText(roomId, summary);
       return;
     }
+    case "history": {
+      if (!ctx.runHistory || !ctx.zalo.isLoggedIn) {
+        await intent.sendText(roomId, "History sync unavailable — log in to Zalo first.");
+        return;
+      }
+      let days: number | undefined;
+      if (args.length > 0) {
+        days = /^\d+$/.test(args[0]!) && args.length === 1 ? Number(args[0]) : NaN;
+        if (!Number.isInteger(days) || days < 1) {
+          await intent.sendText(roomId, "Usage: history [days] — e.g. 'history' or 'history 30'. Syncs messages from your phone after you confirm there.");
+          return;
+        }
+      }
+      const summary = await ctx.runHistory(days, async (text) => {
+        await intent.sendText(roomId, text);
+      });
+      await intent.sendText(roomId, summary);
+      return;
+    }
   }
 }
 
-const COMMANDS = new Set(["ping", "login", "logout", "status", "sync"]);
+const COMMANDS = new Set(["ping", "login", "logout", "status", "sync", "history"]);
+/** Commands that take arguments (`history 30`); all others must match exactly. */
+const COMMANDS_WITH_ARGS = new Set(["history"]);
+const HELP = "sh-zalo bridge bot ready. Commands: ping | login | logout | status | sync | history [days]";
 
 /**
  * Handles bot-directed events. Returns true when the event was consumed. Commands
@@ -216,7 +241,7 @@ export async function handleBotEvent(ctx: BotCommandContext, event: WeakEvent): 
     const content = event.content as { membership?: string };
     if (content.membership === "invite" && event.sender === ctx.ownerUserId) {
       await ctx.bridge.getIntent().join(event.room_id);
-      await ctx.bridge.getIntent().sendText(event.room_id, "sh-zalo bridge bot ready. Commands: ping | login | logout | status | sync");
+      await ctx.bridge.getIntent().sendText(event.room_id, HELP);
     }
     return true;
   }
@@ -224,9 +249,11 @@ export async function handleBotEvent(ctx: BotCommandContext, event: WeakEvent): 
   if (event.type !== "m.room.message") return false;
   if (event.sender !== ctx.ownerUserId) return false; // commands are owner-only
   const body = (event.content as { body?: string }).body?.trim().toLowerCase();
-  if (!body || !COMMANDS.has(body)) return false;
+  if (!body) return false;
+  const [command = "", ...args] = body.split(/\s+/);
+  if (!COMMANDS.has(command) || (args.length > 0 && !COMMANDS_WITH_ARGS.has(command))) return false;
 
   const roomId = event.room_id;
-  runDetached(ctx, roomId, body, () => runCommand(ctx, botUserId, roomId, body));
+  runDetached(ctx, roomId, command, () => runCommand(ctx, botUserId, roomId, command, args));
   return true;
 }

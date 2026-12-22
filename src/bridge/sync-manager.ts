@@ -3,6 +3,9 @@
 // and a bounded slice of recent DM history. Paced deliberately — burst API traffic
 // on the user's MAIN Zalo account is a ban-risk surface.
 //
+// Real history (bot command `history [days]`): Zalo Web's "Sync messages from phone".
+// The web APIs above only expose a handful of recent messages; the phone has it all.
+//
 // Also the single entry point for ALL history (connect replay included):
 // dispatchHistory() drops already-bridged msgIds and feeds the rest to the inbound
 // queue marked historical, in the order that comes out chronological once sent
@@ -12,7 +15,8 @@ import type { MappingStore } from "./mapping-store.ts";
 import type { PortalManager } from "./portal-manager.ts";
 import { orderForBackfill } from "../matrix/historical-send.ts";
 import type { ZaloMessage, ZaloThreadType } from "../zalo/types.ts";
-import type { ZaloClient } from "../zalo/zalo-client.ts";
+import { describeSyncFailure } from "../zalo/sync-history.ts";
+import type { HistorySyncProgress, HistorySyncResult, ZaloClient } from "../zalo/zalo-client.ts";
 
 const PACE_MS = 1_500;
 const GROUP_LIMIT = 10;
@@ -28,6 +32,12 @@ export interface BackfillLimits {
   dmMaxPages: number;
   /** how long to wait for each page's reply */
   pageTimeoutMs: number;
+  /** `history` without an argument syncs this many days from the phone */
+  historyDefaultDays: number;
+  /** `history <days>` is clamped to this */
+  historyMaxDays: number;
+  /** most recent conversations a `history` run bridges (portals created as needed) */
+  historyMaxConversations: number;
 }
 
 export const DEFAULT_BACKFILL_LIMITS: BackfillLimits = {
@@ -36,7 +46,16 @@ export const DEFAULT_BACKFILL_LIMITS: BackfillLimits = {
   dmMaxAgeMs: 7 * 24 * 3600_000,
   dmMaxPages: 5,
   pageTimeoutMs: 10_000,
+  historyDefaultDays: 14,
+  historyMaxDays: 90,
+  historyMaxConversations: 50,
 };
+
+const DAY_MS = 24 * 3600_000;
+/** Message-count progress from the phone is posted at most this often. */
+const HISTORY_PROGRESS_EVERY_MS = 15_000;
+/** zca-js syncMessages default confirmation window. */
+const HISTORY_CONFIRM_TIMEOUT_MS = 120_000;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -48,9 +67,9 @@ function olderMsgId(a: string | null, b: string): string {
 }
 
 export interface SyncManagerDeps {
-  zalo: Pick<ZaloClient, "getPinnedThreadIds" | "getAllGroupIds" | "getUserProfile" | "getGroupName" | "getGroupHistory" | "requestOldMessagesPage">;
+  zalo: Pick<ZaloClient, "getPinnedThreadIds" | "getAllGroupIds" | "getUserProfile" | "getGroupName" | "getGroupHistory" | "requestOldMessagesPage" | "syncHistory">;
   portals: Pick<PortalManager, "getOrCreatePortal">;
-  inbound: Pick<InboundHandler, "handle">;
+  inbound: Pick<InboundHandler, "handle" | "enqueue">;
   store: Pick<MappingStore, "hasMessage" | "getPortalByThread" | "getOldestBridgedTs">;
   /** batch_send support decides the dispatch order (HistoricalSender.supportsBatchSend) */
   supportsBatchSend: () => Promise<boolean>;
@@ -119,7 +138,7 @@ export class SyncManager {
   }
 
   private async doRun(): Promise<string> {
-    const { zalo, portals } = this.deps;
+    const { zalo } = this.deps;
     // Pinned entries arrive already typed (Zalo's u<uid>/g<groupId> prefix, decoded by
     // the client), so they need no help from the group list to be classified.
     const pinned = await zalo.getPinnedThreadIds();
@@ -142,21 +161,8 @@ export class SyncManager {
     for (const target of targets) {
       await sleep(this.paceMs);
       try {
-        if (target.type === "user") {
-          const profile = await zalo.getUserProfile(target.threadId);
-          await portals.getOrCreatePortal({
-            threadId: target.threadId,
-            threadType: "user",
-            senderId: target.threadId, // DM peer uid == thread id
-            senderName: profile?.displayName,
-          });
-        } else {
-          await portals.getOrCreatePortal({
-            threadId: target.threadId,
-            threadType: "group",
-            senderId: "",
-            resolveGroupName: (id) => zalo.getGroupName(id),
-          });
+        await this.ensurePortal(target.threadId, target.type);
+        if (target.type === "group") {
           if (this.limits.groupMessages > 0) {
             const history = await zalo.getGroupHistory(target.threadId, this.limits.groupMessages);
             backfilled += await this.dispatchHistory(history, { quiet: true });
@@ -169,8 +175,10 @@ export class SyncManager {
     }
 
     let dmLine: string;
+    let dmQueued = 0;
     try {
       const dm = await this.backfillDms();
+      dmQueued = dm.queued;
       dmLine = dm.pages === 0 && dm.queued === 0
         ? `DM backfill skipped (${dm.stopped}).`
         : `Backfilled ${dm.queued} new DM messages from ${dm.pages} page(s) of recent history (stopped: ${dm.stopped}).`;
@@ -185,8 +193,150 @@ export class SyncManager {
       dmLine,
       "History keeps its original Zalo timestamps.",
     ];
+    if (backfilled === 0 && dmQueued === 0) {
+      lines.push(
+        `Zalo Web only exposes a few recent messages this way. For real history send 'history' (last ${this.limits.historyDefaultDays} days) or 'history <days>' (up to ${this.limits.historyMaxDays}) — it syncs from your phone after you confirm there.`,
+      );
+    }
     if (failures.length) lines.push(`Failures: ${failures.join("; ")}`);
     return lines.join("\n");
+  }
+
+  /** Portal for a thread, with a proper name: DM peer profile / group name (Zalo lookups). */
+  private async ensurePortal(threadId: string, threadType: ZaloThreadType): Promise<void> {
+    const { zalo, portals } = this.deps;
+    if (threadType === "user") {
+      const profile = await zalo.getUserProfile(threadId);
+      await portals.getOrCreatePortal({
+        threadId,
+        threadType: "user",
+        senderId: threadId, // DM peer uid == thread id
+        senderName: profile?.displayName,
+      });
+    } else {
+      await portals.getOrCreatePortal({
+        threadId,
+        threadType: "group",
+        senderId: "",
+        resolveGroupName: (id) => zalo.getGroupName(id),
+      });
+    }
+  }
+
+  /**
+   * `history [days]`: sync from the phone, create portals for the most recent
+   * conversations, and bridge their messages through dispatchHistory — original
+   * timestamps, older history inserted before existing messages, silent and read,
+   * deduped against what is already bridged. Progress goes to `report`; the returned
+   * string is the final summary (or the explanation of a failure).
+   */
+  async runHistory(opts: { days?: number; report: (text: string) => Promise<void> }): Promise<string> {
+    if (this.running) return "A sync is already running — wait for it to finish, then try again.";
+    this.running = true;
+    try {
+      return await this.doHistory(opts);
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async doHistory(opts: { days?: number; report: (text: string) => Promise<void> }): Promise<string> {
+    const { historyDefaultDays, historyMaxDays, historyMaxConversations } = this.limits;
+    const requested = opts.days ?? historyDefaultDays;
+    const days = Math.min(Math.max(1, Math.floor(requested)), historyMaxDays);
+    // Progress posts are fire-and-forget from zca-js callbacks: chain them so they land
+    // in order, and never let a failed post abort the sync.
+    let posts = Promise.resolve();
+    const post = (text: string): void => {
+      posts = posts.then(() => opts.report(text)).catch((err) => console.warn("[history] progress post failed:", (err as Error).message));
+    };
+    post(
+      `${days !== requested ? `Capped at ${historyMaxDays} days. ` : ""}Requesting the last ${days} days of history from your phone. ` +
+        `Open Zalo on your phone and confirm the sync request from "Beeper bridge" (you have ${HISTORY_CONFIRM_TIMEOUT_MS / 60_000} minutes)…`,
+    );
+
+    let result: HistorySyncResult;
+    try {
+      result = await this.deps.zalo.syncHistory({
+        fromMs: Date.now() - days * DAY_MS,
+        confirmTimeoutMs: HISTORY_CONFIRM_TIMEOUT_MS,
+        onProgress: this.historyProgressReporter(post),
+      });
+    } catch (err) {
+      await posts;
+      console.warn("[history] sync from phone failed:", err);
+      return describeSyncFailure(err, HISTORY_CONFIRM_TIMEOUT_MS / 60_000).message;
+    }
+    await posts;
+
+    const withMessages = result.conversations.filter((c) => c.messages.length > 0);
+    const selected = withMessages.slice(0, historyMaxConversations); // newest conversations first
+    const received = selected.reduce((n, c) => n + c.messages.length, 0);
+    if (selected.length > 0) {
+      await opts.report(`Received ${result.stats.messages} messages in ${withMessages.length} conversations. Bridging ${received} of them into ${selected.length} conversations…`);
+    }
+
+    let portalsReady = 0;
+    let queued = 0;
+    const failures: string[] = [];
+    const threads: string[] = [];
+    for (const conversation of selected) {
+      try {
+        if (!this.deps.store.getPortalByThread(conversation.threadId)) {
+          await sleep(this.paceMs); // profile / group-name lookups hit Zalo
+          await this.ensurePortal(conversation.threadId, conversation.threadType);
+        }
+        portalsReady++;
+        queued += await this.dispatchHistory(conversation.messages, { quiet: true });
+        threads.push(conversation.threadId);
+      } catch (err) {
+        failures.push(`${conversation.threadId}: ${(err as Error).message}`);
+      }
+    }
+    // Wait for the per-thread queues to drain, so "done" means sent
+    await Promise.all(threads.map((threadId) => this.deps.inbound.enqueue(threadId, async () => {}, "history drain")));
+
+    const { stats } = result;
+    const lines = [
+      `History sync done (last ${days} days): ${result.conversations.length} conversations from your phone, ${withMessages.length} with messages.`,
+      `Bridged ${queued} new messages into ${portalsReady} conversations (${received - queued} were already bridged), with their original timestamps, silently and marked read.`,
+    ];
+    if (withMessages.length > selected.length) {
+      lines.push(`Only the ${historyMaxConversations} most recent conversations were bridged (backfill.historyMaxConversations).`);
+    }
+    const skipped = [
+      stats.recalls ? `${stats.recalls} recalled` : "",
+      stats.unsupported ? `${stats.unsupported} unsupported (shown as notices)` : "",
+      stats.unresolved ? `${stats.unresolved} with an unknown sender or conversation` : "",
+      stats.dropped ? `${stats.dropped} failed/system rows` : "",
+    ].filter(Boolean);
+    if (skipped.length) lines.push(`Not bridged as messages: ${skipped.join(", ")}.`);
+    if (result.phoneErrors) lines.push(`Your phone failed to send ${result.phoneErrors} piece(s) of data; the rest was used.`);
+    if (result.conversations.length === 0) lines.push("Your phone returned no conversations for that period.");
+    if (failures.length) lines.push(`Failures: ${failures.join("; ")}`);
+    return lines.join("\n");
+  }
+
+  private historyProgressReporter(post: (text: string) => void): (progress: HistorySyncProgress) => void {
+    const announced = new Set<string>();
+    let lastMessagesPost = 0;
+    return (progress) => {
+      if (progress.type === "device") {
+        if (announced.has(progress.status)) return;
+        announced.add(progress.status);
+        if (progress.status === "waiting-confirm") post('Confirm the sync on your phone: Zalo is showing a request from "Beeper bridge".');
+        else if (progress.status === "waking-phone") post("Zalo on your phone is in the background — asking it to wake up. Open the app if nothing happens.");
+        else if (progress.status === "confirmed") post("Confirmed on the phone — receiving data…");
+      } else if (progress.type === "conversations") {
+        post(`Your phone has ${progress.total} conversations in that period; fetching their messages…`);
+      } else {
+        const now = Date.now();
+        const finished = progress.conversations >= progress.totalConversations;
+        if (!finished && now - lastMessagesPost < HISTORY_PROGRESS_EVERY_MS) return;
+        lastMessagesPost = now;
+        post(`Received ${progress.messages} messages (${progress.conversations}/${progress.totalConversations} conversations)…`);
+      }
+    };
   }
 
   /**

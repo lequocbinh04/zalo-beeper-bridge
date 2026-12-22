@@ -217,9 +217,13 @@ const sync = new SyncManager({
     dmMaxAgeMs: config.backfill.dmMaxAgeHours * 3600_000,
     dmMaxPages: config.backfill.dmMaxPages,
     pageTimeoutMs: config.backfill.pageTimeoutMs,
+    historyDefaultDays: config.backfill.historyDefaultDays,
+    historyMaxDays: config.backfill.historyMaxDays,
+    historyMaxConversations: config.backfill.historyMaxConversations,
   },
 });
 ctx.runSync = () => sync.run();
+ctx.runHistory = (days, report) => sync.runHistory({ days, report });
 
 // Fail fast if computed ghost MXIDs cannot be registered under this appservice
 const usersRegex = registration.namespaces?.users?.[0]?.regex;
