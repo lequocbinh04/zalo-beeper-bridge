@@ -64,3 +64,8 @@ backfill:
   # Catch-up history older than this lands read and silent (0 = only your own
   # messages and `sync` backfill are silent).
   unreadHoursThreshold: 24
+  # `history [days]`: Zalo's "Sync messages from phone" (confirm on the phone). Pulls
+  # full DM + group history from the phone with original timestamps, silently.
+  historyDefaultDays: 14
+  historyMaxDays: 90
+  historyMaxConversations: 50

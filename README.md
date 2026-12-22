@@ -129,6 +129,7 @@ Send these to the bridge bot in its management chat (owner only):
 | `logout` | log out and clear saved credentials |
 | `status` | login state, listener state, uptime |
 | `sync` | pre-create portals for pinned conversations + top groups and backfill recent group and DM history (silently, with original timestamps) |
+| `history [days]` | pull older DM and group history from your phone (Zalo's "Sync messages from phone"; confirm on the phone). Default 14 days, max 90 |
 
 ## Architecture
 
