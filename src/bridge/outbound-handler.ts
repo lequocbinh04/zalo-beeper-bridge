@@ -8,6 +8,7 @@ import { imageSize } from "image-size";
 import type { Bridge, WeakEvent } from "matrix-appservice-bridge";
 import type { EchoMediaKind, EchoSuppressor } from "./echo-suppressor.ts";
 import { downloadMatrixMedia } from "./media-handler.ts";
+import { decryptAttachment, mediaSource, type EncryptedFile } from "../matrix/e2ee/attachments.ts";
 import { mentionsFromUserIds, parseOutboundMentions } from "./mentions.ts";
 import type { MappingStore, PortalRow } from "./mapping-store.ts";
 import { extForMime, isZaloPlayableMp4, Transcoder } from "./transcode.ts";
@@ -57,6 +58,8 @@ interface MatrixMediaContent {
     w?: number;
     h?: number;
     thumbnail_url?: string;
+    /** encrypted rooms: the thumbnail as an EncryptedFile instead of thumbnail_url */
+    thumbnail_file?: EncryptedFile;
     thumbnail_info?: { mimetype?: string };
   };
   "org.matrix.msc3245.voice"?: unknown;
@@ -135,18 +138,18 @@ export class OutboundHandler {
     const content = event.content as {
       msgtype?: string;
       body?: string;
-      url?: string;
       formatted_body?: string;
       "m.mentions"?: { user_ids?: string[] };
       "m.new_content"?: { body?: string; formatted_body?: string; "m.mentions"?: { user_ids?: string[] } };
       "m.relates_to"?: { rel_type?: string; event_id?: string; "m.in_reply_to"?: { event_id?: string } };
     };
 
-    // Media (encrypted rooms put the mxc under file.url; unencrypted under url)
+    // Media: plain `url`, or in encrypted rooms an EncryptedFile under `file` whose
+    // download is ciphertext and must be decrypted before it goes anywhere near Zalo
     if (content.msgtype === "m.image" || content.msgtype === "m.video" || content.msgtype === "m.file" || content.msgtype === "m.audio") {
-      const mxc = content.url ?? (content as { file?: { url?: string } }).file?.url;
-      if (mxc) {
-        await this.handleMedia(event, portal, content.msgtype, mxc, content as MatrixMediaContent);
+      const source = mediaSource(content as Record<string, unknown>);
+      if (source) {
+        await this.handleMedia(event, portal, content.msgtype, source, content as MatrixMediaContent);
         return true;
       }
     }
@@ -232,7 +235,13 @@ export class OutboundHandler {
     return true;
   }
 
-  private async handleMedia(event: WeakEvent, portal: PortalRow, msgtype: string, mxcUrl: string, content: MatrixMediaContent): Promise<void> {
+  private async handleMedia(
+    event: WeakEvent,
+    portal: PortalRow,
+    msgtype: string,
+    source: { mxc: string; file?: EncryptedFile },
+    content: MatrixMediaContent,
+  ): Promise<void> {
     if (event.sender !== this.deps.ownerUserId) return;
     if (event.event_id && this.deps.store.hasEventId(event.event_id)) return;
     // MSC2530 caption: only when `filename` is present and body differs from it.
@@ -256,13 +265,12 @@ export class OutboundHandler {
     };
     try {
       // Authenticated-media download via fetch (bot-sdk's downloadContent 400s on Beeper's R2 redirect)
-      const { buffer: data, mimetype: dlType } = await downloadMatrixMedia(
-        this.deps.homeserverUrl,
-        this.deps.matrixToken,
-        mxcUrl,
-        this.deps.mediaMaxBytes,
-      );
-      const mimetype = content.info?.mimetype ?? dlType;
+      const downloaded = await downloadMatrixMedia(this.deps.homeserverUrl, this.deps.matrixToken, source.mxc, this.deps.mediaMaxBytes);
+      // Encrypted attachment: the hash is verified before decrypting, and a mismatch
+      // throws (→ failure notice) — ciphertext is never forwarded to Zalo.
+      const data = source.file ? decryptAttachment(downloaded.buffer, source.file) : downloaded.buffer;
+      // The real type travels in the event; an encrypted download is application/octet-stream
+      const mimetype = content.info?.mimetype ?? downloaded.mimetype;
       // m.image keeps the strict filename (a body like "IMG.HEIC" must not reroute a photo as a file)
       const nameHint = msgtype === "m.image" ? content.filename : (content.filename ?? (caption ? undefined : content.body));
       const filename = buildFilename(msgtype, nameHint, mimetype);
@@ -389,17 +397,18 @@ export class OutboundHandler {
   ): Promise<{ buffer: Buffer; ext: string; width: number; height: number } | null> {
     let buffer: Buffer | null = null;
     let ext = "jpg";
-    const thumbMxc = content.info?.thumbnail_url;
-    if (thumbMxc) {
+    const thumbSource = mediaSource({ url: content.info?.thumbnail_url, file: content.info?.thumbnail_file });
+    if (thumbSource) {
       try {
-        const dl = await downloadMatrixMedia(this.deps.homeserverUrl, this.deps.matrixToken, thumbMxc, THUMBNAIL_MAX_BYTES);
+        const dl = await downloadMatrixMedia(this.deps.homeserverUrl, this.deps.matrixToken, thumbSource.mxc, THUMBNAIL_MAX_BYTES);
         const thumbExt = THUMBNAIL_EXT[content.info?.thumbnail_info?.mimetype ?? dl.mimetype];
         if (thumbExt) {
-          buffer = dl.buffer;
+          // thumbnail_file: decrypt (hash-checked); a bad one falls back to an ffmpeg frame below
+          buffer = thumbSource.file ? decryptAttachment(dl.buffer, thumbSource.file) : dl.buffer;
           ext = thumbExt;
         }
       } catch (err) {
-        console.warn("[outbound] Matrix video thumbnail download failed:", (err as Error).message);
+        console.warn("[outbound] Matrix video thumbnail unusable (download or decryption failed):", (err as Error).message);
       }
     }
     if (!buffer) {

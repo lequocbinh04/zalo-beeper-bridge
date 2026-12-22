@@ -5,6 +5,8 @@
 // ends in MatrixClient.prototype.sendEvent (state events, redactions and receipts use
 // other endpoints and stay cleartext, as the spec requires). Wrapping that one method
 // encrypts for all intents without touching any existing call site.
+// Raw-HTTP sends bypass it and must encrypt themselves via encryptForSend: today that
+// is matrix/historical-send.ts (batch_send and ?ts= sends).
 //
 // The bot's single crypto device does the encrypting and the *calling* intent sends
 // the resulting m.room.encrypted event — exactly what mautrix-go bridges do

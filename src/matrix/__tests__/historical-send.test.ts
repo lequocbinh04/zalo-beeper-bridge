@@ -180,3 +180,91 @@ describe("HistoricalSender.wrap — ts-massaged sends", () => {
     expect(wrapped.userId).toBe(intent.userId);
   });
 });
+
+describe("HistoricalSender in encrypted rooms (E2EE)", () => {
+  const SEALED = { algorithm: "m.megolm.v1.aes-sha2", ciphertext: "opaque", sender_key: "k", session_id: "s", device_id: "BRIDGEDEV" };
+
+  /** OutgoingEncryptor stand-in: encrypts for ROOM, plaintext elsewhere, like BridgeCrypto.encryptForSend. */
+  function encryptor(behaviour: "encrypt" | "plain" | "throw" = "encrypt") {
+    return {
+      encryptForSend: vi.fn(async (_client: unknown, _roomId: string, _type: string, _content: Record<string, unknown>) => {
+        if (behaviour === "throw") throw new Error("cannot read room encryption state");
+        return behaviour === "encrypt" ? SEALED : null;
+      }),
+    };
+  }
+
+  function makeEncryptingSender(client: RawMatrixClient, enc: ReturnType<typeof encryptor>, oldest: number | null = null) {
+    const recordZaloTs = vi.fn();
+    const sender = new HistoricalSender({ botClient: () => client, getOldestBridgedTs: () => oldest, recordZaloTs, encryptor: enc });
+    return { sender, recordZaloTs };
+  }
+
+  it("batch_send: each event goes out as m.room.encrypted, keeping sender, timestamp and deterministic id (mautrix BatchSend)", async () => {
+    const client = botClient({ batch: true });
+    const enc = encryptor();
+    const { sender } = makeEncryptingSender(client, enc, 5_000);
+    const intent = fakeIntent();
+
+    await sender.wrap(intent as unknown as Intent, { msgId: "e1", timestamp: 1_000 }).sendMessage(ROOM, { msgtype: "m.text", body: "secret history" });
+
+    // encrypted with the SENDING intent's client (a member), after it joined
+    expect(enc.encryptForSend).toHaveBeenCalledWith(intent.matrixClient, ROOM, "m.room.message", { msgtype: "m.text", body: "secret history" });
+    expect(intent.join.mock.invocationCallOrder[0]).toBeLessThan(enc.encryptForSend.mock.invocationCallOrder[0]!);
+    const body = client.doRequest.mock.calls.find((c) => c[0] === "POST")![3] as { forward: boolean; events: Array<Record<string, unknown>> };
+    expect(body.forward).toBe(false);
+    expect(body.events).toEqual([
+      { type: "m.room.encrypted", sender: intent.userId, origin_server_ts: 1_000, event_id: deterministicEventId(ROOM, "e1", 0, "zalo.me"), room_id: ROOM, content: SEALED },
+    ]);
+    expect(JSON.stringify(client.doRequest.mock.calls)).not.toContain("secret history");
+  });
+
+  it("ts send: PUTs m.room.encrypted with ?ts= and the same deterministic txnId", async () => {
+    const enc = encryptor();
+    const { sender } = makeEncryptingSender(botClient({ batch: false }), enc);
+    const intent = fakeIntent();
+
+    await sender.wrap(intent as unknown as Intent, { msgId: "e2", timestamp: 1_234 }).sendEvent(ROOM, "m.sticker", { body: "sticker", file: { url: "mxc://x/enc" } });
+
+    expect(intent.matrixClient.doRequest).toHaveBeenCalledWith(
+      "PUT",
+      `/_matrix/client/v3/rooms/${encodeURIComponent(ROOM)}/send/m.room.encrypted/zalo-hist-e2-0`,
+      { ts: "1234" },
+      SEALED,
+    );
+    expect(enc.encryptForSend.mock.calls[0]?.[2]).toBe("m.sticker");
+  });
+
+  it("the batch_send → ts fallback re-uses the already sealed event", async () => {
+    const client = botClient({ batch: true, batchError: { statusCode: 404 } });
+    const enc = encryptor();
+    const { sender } = makeEncryptingSender(client, enc);
+    const intent = fakeIntent();
+
+    await sender.wrap(intent as unknown as Intent, { msgId: "e3", timestamp: 7 }).sendText(ROOM, "x");
+
+    expect(enc.encryptForSend).toHaveBeenCalledTimes(1);
+    expect(intent.matrixClient.doRequest).toHaveBeenCalledWith("PUT", expect.stringContaining("/send/m.room.encrypted/zalo-hist-e3-0"), { ts: "7" }, SEALED);
+  });
+
+  it("fails closed: when encryption fails nothing is sent by either route and the ts is not recorded", async () => {
+    for (const batch of [true, false]) {
+      const client = botClient({ batch });
+      const { sender, recordZaloTs } = makeEncryptingSender(client, encryptor("throw"));
+      const intent = fakeIntent();
+      await expect(sender.wrap(intent as unknown as Intent, { msgId: "e4", timestamp: 1 }).sendMessage(ROOM, { body: "x" })).rejects.toThrow(
+        "cannot read room encryption state",
+      );
+      expect(client.doRequest.mock.calls.filter((c) => c[0] !== "GET")).toEqual([]);
+      expect(intent.matrixClient.doRequest).not.toHaveBeenCalled();
+      expect(recordZaloTs).not.toHaveBeenCalled();
+    }
+  });
+
+  it("plaintext rooms are unchanged when the encryptor says so", async () => {
+    const { sender } = makeEncryptingSender(botClient({ batch: false }), encryptor("plain"));
+    const intent = fakeIntent();
+    await sender.wrap(intent as unknown as Intent, { msgId: "e5", timestamp: 1 }).sendMessage(ROOM, { body: "hi" });
+    expect(intent.matrixClient.doRequest).toHaveBeenCalledWith("PUT", expect.stringContaining("/send/m.room.message/zalo-hist-e5-0"), { ts: "1" }, { body: "hi" });
+  });
+});

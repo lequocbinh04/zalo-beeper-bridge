@@ -1,9 +1,13 @@
 // Inbound media pipeline: Zalo CDN URL → download → Matrix content repo → Matrix
 // media event (m.image / m.video / m.audio voice note / m.file / m.sticker).
+// With E2EE on, uploads into encrypted rooms (thumbnails included) are encrypted
+// attachments referenced by `file` / `thumbnail_file` (matrix/e2ee/room-media.ts):
+// every bridgeInbound* takes the room check as its last argument.
 // Phase 1 verified the CDN is public (no session headers), but URLs may expire —
 // always download immediately on event receipt.
 import { imageSize } from "image-size";
 import type { Intent } from "matrix-appservice-bridge";
+import { mediaRef, mustEncryptMedia, thumbnailRef, uploadRoomMedia, type RoomEncryptionCheck, type UploadedMedia } from "../matrix/e2ee/room-media.ts";
 import { extForMime, Transcoder } from "./transcode.ts";
 
 export interface InboundPhoto {
@@ -136,24 +140,36 @@ export async function fetchMediaCapped(url: string, maxBytes: number): Promise<F
   }
 }
 
-// Sticker mxc cache — the same sticker id is sent many times; upload once per run.
+// Sticker upload cache — the same sticker id is sent many times; upload once per run.
 // Bounded because the bridge process runs for months and sticker ids are
 // contact-influenced unbounded input: insertion-order eviction past the cap.
+// Keyed per sticker AND per room kind: a plain mxc must never be referenced from an
+// encrypted room (the repo would hold the plaintext), and an encrypted upload is
+// useless as a plain `url`. The encrypted entry keeps the whole EncryptedFile (key
+// included) so it can be re-sent to any encrypted room, as mautrix-telegram does
+// with its re-upload cache; the sticker art itself is public Zalo content.
 const STICKER_CACHE_MAX_ENTRIES = 200;
-type StickerMxc = { mxc: string; mimetype: string; size: number };
-const stickerMxcCache = new Map<number, StickerMxc>();
+type StickerUpload = { media: UploadedMedia; mimetype: string; size: number };
+const stickerUploadCache = new Map<string, StickerUpload>();
 
-function rememberSticker(stickerId: number, entry: StickerMxc): void {
-  stickerMxcCache.delete(stickerId); // re-insert at newest position on refresh
-  stickerMxcCache.set(stickerId, entry);
-  while (stickerMxcCache.size > STICKER_CACHE_MAX_ENTRIES) {
-    const oldest = stickerMxcCache.keys().next();
+function stickerCacheKey(stickerId: number, encrypted: boolean): string {
+  return `${encrypted ? "enc" : "plain"}:${stickerId}`;
+}
+
+function rememberSticker(key: string, entry: StickerUpload): void {
+  stickerUploadCache.delete(key); // re-insert at newest position on refresh
+  stickerUploadCache.set(key, entry);
+  while (stickerUploadCache.size > STICKER_CACHE_MAX_ENTRIES) {
+    const oldest = stickerUploadCache.keys().next();
     if (oldest.done) break;
-    stickerMxcCache.delete(oldest.value);
+    stickerUploadCache.delete(oldest.value);
   }
 }
 
-/** Renders a Zalo sticker as a native Matrix m.sticker event. */
+/**
+ * Renders a Zalo sticker as a native Matrix m.sticker event. In encrypted rooms it
+ * carries `file` instead of `url`, like the stickers mautrix bridges send to Beeper.
+ */
 export async function bridgeInboundSticker(
   intent: Intent,
   roomId: string,
@@ -161,17 +177,20 @@ export async function bridgeInboundSticker(
   imageUrl: string,
   maxBytes: number,
   extra?: Record<string, unknown>,
+  isRoomEncrypted?: RoomEncryptionCheck,
 ): Promise<MediaResult> {
-  let cached = stickerMxcCache.get(stickerId);
+  const encrypted = await mustEncryptMedia(isRoomEncrypted, intent.matrixClient, roomId);
+  const key = stickerCacheKey(stickerId, encrypted);
+  let cached = stickerUploadCache.get(key);
   if (!cached) {
     const { buffer, mimetype } = await fetchMediaCapped(imageUrl, maxBytes);
-    const mxc = await intent.uploadContent(buffer, { type: mimetype, name: `zalo-sticker-${stickerId}` });
-    cached = { mxc, mimetype, size: buffer.byteLength };
-    rememberSticker(stickerId, cached);
+    const media = await uploadRoomMedia(intent, buffer, { type: mimetype, name: `zalo-sticker-${stickerId}` }, encrypted);
+    cached = { media, mimetype, size: buffer.byteLength };
+    rememberSticker(key, cached);
   }
   const { event_id } = await intent.sendEvent(roomId, "m.sticker", {
     body: "sticker",
-    url: cached.mxc,
+    ...mediaRef(cached.media),
     info: { mimetype: cached.mimetype, size: cached.size },
     ...extra,
   });
@@ -184,15 +203,17 @@ export async function bridgeInboundPhoto(
   photo: InboundPhoto,
   maxBytes: number,
   extra?: Record<string, unknown>,
+  isRoomEncrypted?: RoomEncryptionCheck,
 ): Promise<MediaResult> {
+  const encrypted = await mustEncryptMedia(isRoomEncrypted, intent.matrixClient, roomId);
   const { buffer, mimetype } = await fetchMediaCapped(photo.url, maxBytes);
   const ext = mimetype.split("/")[1]?.split(";")[0] ?? "jpg";
-  const mxcUrl = await intent.uploadContent(buffer, { type: mimetype, name: `zalo-photo.${ext}` });
+  const media = await uploadRoomMedia(intent, buffer, { type: mimetype, name: `zalo-photo.${ext}` }, encrypted);
   // MSC2530 caption: body = caption, filename = the actual file name (kept distinct)
   const content: Record<string, unknown> = {
     msgtype: "m.image",
     body: photo.caption || `zalo-photo.${ext}`,
-    url: mxcUrl,
+    ...mediaRef(media),
     info: {
       mimetype,
       size: buffer.byteLength,
@@ -273,14 +294,18 @@ async function fetchInbound(url: string, maxBytes: number, declaredSize?: number
   return fetchMediaCapped(url, maxBytes);
 }
 
-/** Best-effort: download a thumbnail from the Zalo CDN (or extract a frame) and upload it. */
+/**
+ * Best-effort: download a thumbnail from the Zalo CDN (or extract a frame) and upload
+ * it — encrypted, and referenced as `thumbnail_file`, when the video's room is.
+ */
 async function uploadVideoThumbnail(
   intent: Intent,
   video: Buffer,
   videoExt: string,
   thumbUrl: string | undefined,
   transcoder: Transcoder,
-): Promise<{ thumbnail_url: string; thumbnail_info: Record<string, unknown> } | null> {
+  encrypted: boolean,
+): Promise<Record<string, unknown> | null> {
   let thumb: FetchedMedia | null = null;
   if (thumbUrl) {
     try {
@@ -302,8 +327,8 @@ async function uploadVideoThumbnail(
   } catch {
     // dimensions optional
   }
-  const thumbnail_url = await intent.uploadContent(thumb.buffer, { type: thumb.mimetype, name: `zalo-video-thumb.${extForMime(thumb.mimetype, "jpg")}` });
-  return { thumbnail_url, thumbnail_info: info };
+  const media = await uploadRoomMedia(intent, thumb.buffer, { type: thumb.mimetype, name: `zalo-video-thumb.${extForMime(thumb.mimetype, "jpg")}` }, encrypted);
+  return { ...thumbnailRef(media), thumbnail_info: info };
 }
 
 /** Zalo video → m.video with duration/dimensions (payload, else ffprobe) and a thumbnail. */
@@ -314,8 +339,10 @@ export async function bridgeInboundVideo(
   maxBytes: number,
   transcoder?: Transcoder,
   extra?: Record<string, unknown>,
+  isRoomEncrypted?: RoomEncryptionCheck,
 ): Promise<MediaResult> {
   const tc = transcoderOrDefault(transcoder);
+  const encrypted = await mustEncryptMedia(isRoomEncrypted, intent.matrixClient, roomId);
   const fetched = await fetchInbound(video.url, maxBytes, video.size);
   const mimetype = fetched.mimetype.startsWith("video/") ? fetched.mimetype : "video/mp4";
   const ext = extForMime(mimetype, "mp4");
@@ -326,16 +353,16 @@ export async function bridgeInboundVideo(
     height ||= probe?.height;
     durationMs ||= probe?.durationMs;
   }
-  const thumbnail = await uploadVideoThumbnail(intent, fetched.buffer, ext, video.thumbUrl, tc).catch((err: Error) => {
+  const thumbnail = await uploadVideoThumbnail(intent, fetched.buffer, ext, video.thumbUrl, tc, encrypted).catch((err: Error) => {
     console.warn("[media] video thumbnail failed:", err.message);
     return null;
   });
   const filename = `zalo-video.${ext}`;
-  const url = await intent.uploadContent(fetched.buffer, { type: mimetype, name: filename });
+  const media = await uploadRoomMedia(intent, fetched.buffer, { type: mimetype, name: filename }, encrypted);
   const content: Record<string, unknown> = {
     msgtype: "m.video",
     body: video.caption || filename,
-    url,
+    ...mediaRef(media),
     info: {
       mimetype,
       size: fetched.buffer.byteLength,
@@ -363,8 +390,10 @@ export async function bridgeInboundVoice(
   maxBytes: number,
   transcoder?: Transcoder,
   extra?: Record<string, unknown>,
+  isRoomEncrypted?: RoomEncryptionCheck,
 ): Promise<MediaResult> {
   const tc = transcoderOrDefault(transcoder);
+  const encrypted = await mustEncryptMedia(isRoomEncrypted, intent.matrixClient, roomId);
   const fetched = await fetchInbound(voice.url, maxBytes, voice.size);
   // Zalo voice is AAC; the CDN may not say so
   const srcMime = fetched.mimetype.startsWith("audio/") ? fetched.mimetype : "audio/mp4";
@@ -375,13 +404,13 @@ export async function bridgeInboundVoice(
   const audio = ogg ?? fetched.buffer;
   const mimetype = ogg ? "audio/ogg" : srcMime;
   const filename = `zalo-voice.${ogg ? "ogg" : srcExt}`;
-  const url = await intent.uploadContent(audio, { type: mimetype, name: filename });
+  const media = await uploadRoomMedia(intent, audio, { type: mimetype, name: filename }, encrypted);
   const duration = durationMs ? Math.round(durationMs) : undefined;
   const content: Record<string, unknown> = {
     msgtype: "m.audio",
     body: "Voice message",
     filename,
-    url,
+    ...mediaRef(media),
     info: { mimetype, size: audio.byteLength, ...(duration ? { duration } : {}) },
     "org.matrix.msc1767.audio": duration ? { duration } : {},
     "org.matrix.msc3245.voice": {},
@@ -398,15 +427,17 @@ export async function bridgeInboundFile(
   file: InboundFile,
   maxBytes: number,
   extra?: Record<string, unknown>,
+  isRoomEncrypted?: RoomEncryptionCheck,
 ): Promise<MediaResult> {
+  const encrypted = await mustEncryptMedia(isRoomEncrypted, intent.matrixClient, roomId);
   const fetched = await fetchInbound(file.url, maxBytes, file.size);
   const mimetype = mimeForFile(file.name, fetched.mimetype);
-  const url = await intent.uploadContent(fetched.buffer, { type: mimetype, name: file.name });
+  const media = await uploadRoomMedia(intent, fetched.buffer, { type: mimetype, name: file.name }, encrypted);
   const { event_id } = await intent.sendMessage(roomId, {
     msgtype: "m.file",
     body: file.name,
     filename: file.name,
-    url,
+    ...mediaRef(media),
     info: { mimetype, size: fetched.buffer.byteLength },
     ...extra,
   });
@@ -423,16 +454,18 @@ export async function bridgeInboundGif(
   gif: InboundGif,
   maxBytes: number,
   extra?: Record<string, unknown>,
+  isRoomEncrypted?: RoomEncryptionCheck,
 ): Promise<MediaResult> {
+  const encrypted = await mustEncryptMedia(isRoomEncrypted, intent.matrixClient, roomId);
   const fetched = await fetchInbound(gif.url, maxBytes);
   const isVideo = fetched.mimetype.startsWith("video/");
   const mimetype = isVideo || fetched.mimetype.startsWith("image/") ? fetched.mimetype : "image/gif";
   const filename = `zalo-gif.${extForMime(mimetype, "gif")}`;
-  const url = await intent.uploadContent(fetched.buffer, { type: mimetype, name: filename });
+  const media = await uploadRoomMedia(intent, fetched.buffer, { type: mimetype, name: filename }, encrypted);
   const content: Record<string, unknown> = {
     msgtype: isVideo ? "m.video" : "m.image",
     body: gif.caption || filename,
-    url,
+    ...mediaRef(media),
     info: {
       mimetype,
       size: fetched.buffer.byteLength,

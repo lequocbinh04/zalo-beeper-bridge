@@ -1,6 +1,7 @@
 // Management commands handled by the bridge bot (@sh-zalobot).
 // Commands accepted ONLY from the configured owner (single-user bridge).
 import type { Bridge, WeakEvent } from "matrix-appservice-bridge";
+import { mediaRef, mustEncryptMedia, uploadRoomMedia, type RoomEncryptionCheck } from "./e2ee/room-media.ts";
 import type { ZaloClient } from "../zalo/zalo-client.ts";
 
 const startedAt = Date.now();
@@ -16,6 +17,9 @@ export interface BotCommandContext {
   ownerUserId: string;
   /** Conversation sync (pinned + top groups); returns a summary message. */
   runSync?: () => Promise<string>;
+  /** E2EE on: the login QR goes up as an encrypted attachment when the management
+   * room is encrypted (BridgeCrypto.isRoomEncrypted). Unset = E2EE off. */
+  isRoomEncrypted?: RoomEncryptionCheck;
 }
 
 // The login QR is a full account-takeover capability while it is on screen — it
@@ -82,12 +86,15 @@ async function handleLogin(ctx: BotCommandContext, roomId: string): Promise<void
   await intent.sendText(roomId, "Generating Zalo QR — scan it with the Zalo app, then confirm on your phone.");
   try {
     await ctx.zalo.loginWithQR(async (png) => {
-      const mxc = await intent.uploadContent(png, { type: "image/png", name: "zalo-login-qr.png" });
+      // The QR is an account-takeover secret: in an encrypted room only ciphertext may
+      // reach the media repo. An unreadable room state throws → login fails, no upload.
+      const encrypted = await mustEncryptMedia(ctx.isRoomEncrypted, intent.matrixClient, roomId);
+      const media = await uploadRoomMedia(intent, png, { type: "image/png", name: "zalo-login-qr.png" }, encrypted);
       const { event_id } = await intent.sendMessage(roomId, {
         msgtype: "m.image",
-        url: mxc,
+        ...mediaRef(media),
         body: "zalo-login-qr.png",
-        info: { mimetype: "image/png" },
+        info: { mimetype: "image/png", size: png.byteLength },
       });
       if (!event_id) return;
       // Each fresh QR supersedes the previous one — redact the stale secret at once

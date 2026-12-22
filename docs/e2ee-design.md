@@ -113,13 +113,27 @@ Files (all under `src/matrix/e2ee/`):
 | `transaction-data.ts` | Pulls stable/unstable MSC2409/MSC3202 fields out of a transaction, filtered to our device. |
 | `room-state.ts` | Caches "is this room encrypted?" and its member list, updated from transactions. |
 | `outgoing.ts` | The single choke point: wraps bot-sdk `MatrixClient.prototype.sendEvent`. |
-| `attachments.ts` | Matrix encrypted attachments (AES-256-CTR, SHA-256, JWK). Ready for media code. |
+| `attachments.ts` | Matrix encrypted attachments (AES-256-CTR, SHA-256, JWK). |
+| `room-media.ts` | Room-aware uploads: plain `url`, or an encrypted attachment referenced by `file` / `thumbnail_file`. Also the plaintext-reference detector used by the encryptor. |
 
 Key behaviours:
 
 - **Fail closed.** If a room's encryption state can't be read, or the crypto device
   is not ready, sends to that room throw instead of going out in plaintext.
   Unencrypted rooms are unaffected.
+  - The encryptor also refuses any event for an encrypted room that still carries a
+    plaintext `mxc://` reference (`url`, `info.thumbnail_url`, or the same inside
+    `m.new_content`). If an upload path ever skips encryption, the send fails visibly
+    instead of pointing at plaintext media.
+- **Raw sends encrypt themselves.** Historical sends (`historical-send.ts`) are raw
+  HTTP and bypass the choke point, so they call `encryptForSend` directly and send
+  `m.room.encrypted`. This is the same as mautrix-go:
+  - `batch_send`: `bridgev2/matrix/connector.go` `BatchSend` runs `Crypto.Encrypt`
+    on every batch event. The type becomes `m.room.encrypted`; sender,
+    `origin_server_ts` and the deterministic `event_id` stay as they were.
+  - `?ts=` sends: `ASIntent.SendMessage` encrypts first, then PUTs
+    `/send/m.room.encrypted/{txnId}?ts=`.
+  - If encryption throws, nothing is sent by either route.
 - **Device lifecycle** (mirrors mautrix):
   - Appservice-login with the stored device ID, which mints a new token each start.
   - Open the store, upload keys if new, then query our own keys.
@@ -199,56 +213,42 @@ Key behaviours:
 - The binding (0.6.2+) disables automatic room-key forwarding, so the bridge
   won't answer key requests from your other devices.
 - Pending undecryptable events live in memory. A restart in that 60 s window drops them.
-- **Media is not encrypted until the media code calls `attachments.ts`.** Until
-  then, a photo bridged into an encrypted room sends its event body encrypted, but
-  the file itself is uploaded in plaintext. See §5.
+- **Encrypted uploads carry no file name.** Ciphertext goes up as
+  `application/octet-stream` with no `filename`, like mautrix's `UploadMedia` and
+  Element. The real name and type travel only inside the encrypted event.
+  - Caveat: bot-sdk still appends an empty `filename=` query parameter.
+- **Sticker cache.** An encrypted sticker upload, including its key, is cached per
+  sticker id and re-used across encrypted rooms, like mautrix-telegram's re-upload
+  cache. The plain and encrypted caches never cross.
+- **`bin/send.ts` refuses encrypted rooms.** The CLI has no crypto device, and the
+  bridge's store must not be opened twice. It only sends after confirming the room
+  has no `m.room.encryption` state.
+- **Profile media stays plain**, because Matrix never encrypts profile or state
+  media. This covers ghost avatars, the remote-profile avatar and the network logo.
 
-## 5. Media integration points (for the media and outbound code)
+## 5. Media integration (implemented)
 
-Helpers in `src/matrix/e2ee/attachments.ts`:
+All uploads to rooms go through `room-media.ts` `uploadRoomMedia(uploader, data,
+{type, name}, encrypted)`:
 
-- `encryptAttachment`
-- `decryptAttachment`
-- `toEncryptedFile`
-- `withEncryptedFile`
-- `mediaSource`
-- `ENCRYPTED_UPLOAD_MIMETYPE`
+- `encrypted` comes from `BridgeCrypto.isRoomEncrypted(intent.matrixClient, roomId)`,
+  asked with the *sending* intent's client.
+  - index.ts injects it as `isRoomEncrypted` into `InboundHandler` and the bot-command
+    context.
+  - A check that throws aborts the upload (fail closed).
+- `mediaRef` / `thumbnailRef` give `{url}` or `{file}`, and `{thumbnail_url}` or
+  `{thumbnail_file}`.
+  - `info.mimetype`, `size`, `w`, `h` and `duration` stay the plaintext values; they
+    travel inside the encrypted event.
 
-To ask whether a room is encrypted, call
-`BridgeCrypto.isRoomEncrypted(intent.matrixClient, roomId)`, passing the *sending*
-intent's client. To give handlers access, inject a dependency from `index.ts`:
-
-```ts
-isRoomEncrypted: (client, roomId) => e2ee ? e2ee.isRoomEncrypted(client, roomId) : Promise.resolve(false)
-```
-
-1. **Zalo→Matrix uploads** (`src/bridge/media-handler.ts`: `bridgeInboundPhoto`,
-   and any video/file/voice uploaders the rewrite adds):
-   - When the room is encrypted:
-     1. `const { ciphertext, info } = encryptAttachment(buffer)`.
-     2. `mxc = await intent.uploadContent(ciphertext, { type: ENCRYPTED_UPLOAD_MIMETYPE, name })`.
-     3. Send `withEncryptedFile(content, toEncryptedFile(info, mxc))`.
-   - Keep `info.mimetype`, `size`, `w` and `h` as the *plaintext* values; they
-     travel inside the encrypted event.
-   - Thumbnails: pass the encrypted thumbnail as the third argument.
-2. **Stickers** (`bridgeInboundSticker`): the mxc cache must be keyed per
-   encrypted or plain room. An encrypted upload can't be reused as a plain `url`,
-   and vice versa. Whether Beeper renders `file` on `m.sticker` is unverified; if
-   in doubt, send the sticker as an encrypted `m.image`.
-3. **Matrix→Zalo downloads** (`src/bridge/outbound-handler.ts` `handleMedia`):
-   - It already reads `file.url`, but today it would forward **ciphertext** to
-     Zalo.
-   - Use `const src = mediaSource(content)`, download `src.mxc` with
-     `downloadMatrixMedia`, and if `src.file` is set, run
-     `decryptAttachment(data, src.file)`.
-   - Take the mimetype from `content.info.mimetype`. The download reports
-     `application/octet-stream`.
-4. **Login QR** (`src/matrix/bot-commands.ts`, the `uploadContent(png …)` call):
-   - If the management room is encrypted, upload the QR as an encrypted
-     attachment. The QR grants Zalo account access, so it shouldn't sit in
-     plaintext on Beeper's media repo.
-5. **Avatars and the network logo** (`uploadAvatar` and `network-branding.ts`)
-   stay plain. Profile and state media are never encrypted in Matrix.
+| Path | Behaviour in an encrypted room |
+|---|---|
+| Zalo→Beeper photo, video (+ CDN or ffmpeg thumbnail), voice note, file, GIF (`media-handler.ts`) | Encrypted attachment; `file` and `info.thumbnail_file`. |
+| Zalo→Beeper sticker | `m.sticker` with `file`. This is the same shape mautrix bridges send to Beeper. Separate encrypted cache. |
+| Beeper→Zalo media (`outbound-handler.ts` `handleMedia`) | `mediaSource(content)` picks `file.url`. The download is decrypted with `decryptAttachment` (SHA-256 verified first) before transcoding or sending. A mismatch posts a failure notice; ciphertext never reaches Zalo. The type comes from `info.mimetype`. |
+| Beeper→Zalo video thumbnail | `info.thumbnail_file` is decrypted the same way. If it fails, the bridge falls back to an ffmpeg frame. |
+| Login QR (`bot-commands.ts`) | Encrypted attachment if the management room is encrypted. If the room state can't be read, no QR is posted. |
+| History (`historical-send.ts`) | `m.room.encrypted` through `batch_send` or `?ts=` (see §2). |
 
 ## 6. Live-test checklist (needs a real Beeper account)
 
@@ -267,4 +267,15 @@ isRoomEncrypted: (client, roomId) => e2ee ? e2ee.isRoomEncrypted(client, roomId)
    directions work.
 7. Delete the bridge device from Beeper's device list and restart. The bridge
    should create a new device on its own.
-8. The bot management room, if Beeper made it encrypted: commands and replies work.
+8. The bot management room, if Beeper made it encrypted: commands and replies
+   work, and the login QR renders. That proves an encrypted `m.image`.
+9. Zalo→Beeper media in an encrypted portal: photo, video with thumbnail, voice
+   note (plays as a voice message), file (right name), GIF and sticker all render.
+   - This confirms hungryserv accepts the nameless `application/octet-stream`
+     upload.
+   - It also confirms Beeper renders `file` on `m.sticker`.
+10. Beeper→Zalo media from an encrypted portal: photo, video, voice note and file
+    arrive on Zalo intact, not as garbage bytes.
+11. Backfill (`sync`) into an encrypted portal: history renders with the original
+    timestamps and no "unable to decrypt". Check this for both `batch_send`
+    (inserted before the oldest message) and `?ts=` sends.

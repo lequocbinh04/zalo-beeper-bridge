@@ -13,6 +13,7 @@ import { cryptoStorePaths, ensureStoreDir, loadOrCreatePassphrase, readDeviceSta
 import { appserviceLogin, createDeviceHttp, logoutDevice } from "./http.ts";
 import { OlmEngine, type MatrixHttp } from "./olm-engine.ts";
 import type { OutgoingEncryptor, RoomClient } from "./outgoing.ts";
+import { plaintextMediaField } from "./room-media.ts";
 import { RoomEncryptionCache, RoomMemberCache, type EncryptionStateContent } from "./room-state.ts";
 import { extractCryptoData, hasCryptoData } from "./transaction-data.ts";
 
@@ -304,6 +305,10 @@ export class BridgeCrypto implements OutgoingEncryptor {
     const encryption = await this.rooms.get(client, roomId);
     if (!encryption) return null;
     // Encrypted room: from here on, failing the send beats leaking plaintext.
+    // A plain mxc reference means some upload path skipped the encrypted-attachment
+    // step (room-media.ts): refuse, so the gap shows up as a failed send.
+    const plainMedia = plaintextMediaField(content);
+    if (plainMedia) throw new Error(`refusing to send ${eventType} with an unencrypted media reference (${plainMedia}) into encrypted room ${roomId}`);
     await this.readyPromise;
     const engine = this.engine;
     if (!engine) throw new Error(`cannot send to encrypted room ${roomId}: E2EE engine is closed`);

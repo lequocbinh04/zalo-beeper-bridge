@@ -3,6 +3,7 @@ import type { Intent } from "matrix-appservice-bridge";
 import {
   bridgeInboundFile,
   bridgeInboundGif,
+  bridgeInboundPhoto,
   bridgeInboundSticker,
   bridgeInboundVideo,
   bridgeInboundVoice,
@@ -12,6 +13,7 @@ import {
   MediaTooLargeError,
 } from "../media-handler.ts";
 import type { Transcoder } from "../transcode.ts";
+import { decryptAttachment, type EncryptedFile } from "../../matrix/e2ee/attachments.ts";
 
 const PNG = new TextEncoder().encode("png-bytes");
 
@@ -322,6 +324,164 @@ describe("bridgeInboundGif", () => {
       msgtype: "m.video",
       info: { mimetype: "video/mp4", "fi.mau.gif": true, "fi.mau.loop": true, "fi.mau.autoplay": true },
     });
+  });
+});
+
+describe("encrypted rooms (E2EE): every upload is an encrypted attachment", () => {
+  const ROOM = "!enc:x";
+
+  function encryptedIntent() {
+    const uploads = new Map<string, { data: Buffer; opts?: { type?: string; name?: string } }>();
+    const uploadContent = vi.fn(async (data: Buffer, opts?: { type?: string; name?: string }) => {
+      const mxc = `mxc://beeper.local/enc${uploads.size + 1}`;
+      uploads.set(mxc, { data: Buffer.from(data), opts });
+      return mxc;
+    });
+    const sendMessage = vi.fn(async (_room: string, _content: Record<string, unknown>) => ({ event_id: "$enc" }));
+    const sendEvent = vi.fn(async (_room: string, _type: string, _content: Record<string, unknown>) => ({ event_id: "$enc" }));
+    const matrixClient = { doRequest: vi.fn() };
+    const intent = { uploadContent, sendMessage, sendEvent, matrixClient } as unknown as Intent;
+    return { intent, uploads, uploadContent, sendMessage, sendEvent, matrixClient };
+  }
+
+  const encryptedRoom = () => vi.fn(async (_client: unknown, _roomId: string) => true);
+
+  /** The EncryptedFile in the event must point at uploaded CIPHERTEXT that decrypts back to `plain`. */
+  function expectEncryptedUpload(uploads: ReturnType<typeof encryptedIntent>["uploads"], file: unknown, plain: Buffer): void {
+    const f = file as EncryptedFile;
+    expect(f).toMatchObject({ v: "v2", key: { alg: "A256CTR", kty: "oct" } });
+    const up = uploads.get(f.url);
+    expect(up).toBeDefined();
+    expect(up?.opts).toEqual({ type: "application/octet-stream" }); // no real mimetype, no file name
+    expect(up?.data.equals(plain)).toBe(false);
+    expect(decryptAttachment(up!.data, f).equals(plain)).toBe(true);
+  }
+
+  it("photo: asks with the sending intent's client, uploads ciphertext, sends `file` instead of `url`", async () => {
+    stubFetchByUrl({ "photo.zdn.vn": fakeResponse(200, { "content-type": "image/jpeg" }) });
+    const { intent, uploads, sendMessage, matrixClient } = encryptedIntent();
+    const check = encryptedRoom();
+
+    await bridgeInboundPhoto(intent, ROOM, { url: "https://photo.zdn.vn/p.jpg", width: 4, height: 3, caption: "hi" }, 1000, {}, check);
+
+    expect(check).toHaveBeenCalledWith(matrixClient, ROOM);
+    const content = sendMessage.mock.calls[0]?.[1] ?? {};
+    expect(content).not.toHaveProperty("url");
+    expect(content).toMatchObject({ msgtype: "m.image", body: "hi", filename: "zalo-photo.jpeg", info: { mimetype: "image/jpeg", size: 9, w: 4, h: 3 } });
+    expectEncryptedUpload(uploads, content.file, Buffer.from(PNG));
+  });
+
+  it("video: encrypts the video AND its thumbnail (thumbnail_file, no thumbnail_url)", async () => {
+    stubFetchByUrl({
+      "video.zdn.vn": fakeResponse(200, { "content-type": "video/mp4" }),
+      "thumb.zdn.vn": fakeResponse(200, { "content-type": "image/jpeg" }, [new TextEncoder().encode("thumb-jpg")]),
+    });
+    const { intent, uploads, sendMessage } = encryptedIntent();
+
+    await bridgeInboundVideo(intent, ROOM, { url: "https://video.zdn.vn/v.mp4", thumbUrl: "https://thumb.zdn.vn/t.jpg", width: 2, height: 2, durationMs: 1 }, 1000, fakeTranscoder(), {}, encryptedRoom());
+
+    const content = sendMessage.mock.calls[0]?.[1] ?? {};
+    const info = content.info as Record<string, unknown>;
+    expect(content).not.toHaveProperty("url");
+    expect(info).not.toHaveProperty("thumbnail_url");
+    expect(info.thumbnail_info).toEqual({ mimetype: "image/jpeg", size: 9 });
+    expectEncryptedUpload(uploads, content.file, Buffer.from(PNG));
+    expectEncryptedUpload(uploads, info.thumbnail_file, Buffer.from("thumb-jpg"));
+  });
+
+  it("video: an ffmpeg-extracted thumbnail frame is encrypted too", async () => {
+    stubFetchByUrl({ "video.zdn.vn": fakeResponse(200, { "content-type": "video/mp4" }) });
+    const { intent, uploads, sendMessage } = encryptedIntent();
+    const tc = fakeTranscoder({ extractThumbnail: vi.fn(async () => Buffer.from("frame")) });
+
+    await bridgeInboundVideo(intent, ROOM, { url: "https://video.zdn.vn/v.mp4", width: 2, height: 2, durationMs: 1 }, 1000, tc, {}, encryptedRoom());
+
+    const info = (sendMessage.mock.calls[0]?.[1] ?? {}).info as Record<string, unknown>;
+    expect(info).not.toHaveProperty("thumbnail_url");
+    expectEncryptedUpload(uploads, info.thumbnail_file, Buffer.from("frame"));
+  });
+
+  it("voice note: the transcoded OGG is encrypted; voice flags stay in the (encrypted) event", async () => {
+    stubFetchByUrl({ "voice.zdn.vn": fakeResponse(200, { "content-type": "audio/mp4" }) });
+    const { intent, uploads, sendMessage } = encryptedIntent();
+    const tc = fakeTranscoder({ toOggOpus: vi.fn(async () => Buffer.from("ogg-opus")) });
+
+    await bridgeInboundVoice(intent, ROOM, { url: "https://voice.zdn.vn/a.m4a", durationMs: 1000 }, 1000, tc, {}, encryptedRoom());
+
+    const content = sendMessage.mock.calls[0]?.[1] ?? {};
+    expect(content).not.toHaveProperty("url");
+    expect(content).toMatchObject({ msgtype: "m.audio", filename: "zalo-voice.ogg", info: { mimetype: "audio/ogg" }, "org.matrix.msc3245.voice": {} });
+    expectEncryptedUpload(uploads, content.file, Buffer.from("ogg-opus"));
+  });
+
+  it("file: the original name stays in the event only, never on the upload", async () => {
+    stubFetchByUrl({ "f1.zdn.vn": fakeResponse(200, { "content-type": "application/octet-stream" }) });
+    const { intent, uploads, uploadContent, sendMessage } = encryptedIntent();
+
+    await bridgeInboundFile(intent, ROOM, { url: "https://f1.zdn.vn/file/abc", name: "Bảng lương.pdf", size: 9 }, 1000, {}, encryptedRoom());
+
+    expect(JSON.stringify(uploadContent.mock.calls.map((c) => c[1]))).not.toContain("lương");
+    const content = sendMessage.mock.calls[0]?.[1] ?? {};
+    expect(content).not.toHaveProperty("url");
+    expect(content).toMatchObject({ msgtype: "m.file", body: "Bảng lương.pdf", filename: "Bảng lương.pdf", info: { mimetype: "application/pdf", size: 9 } });
+    expectEncryptedUpload(uploads, content.file, Buffer.from(PNG));
+  });
+
+  it("GIF (image and MP4-served): encrypted", async () => {
+    stubFetchByUrl({ "gif.zdn.vn": fakeResponse(200, { "content-type": "image/gif" }), "gifv.zdn.vn": fakeResponse(200, { "content-type": "video/mp4" }) });
+    const { intent, uploads, sendMessage } = encryptedIntent();
+
+    await bridgeInboundGif(intent, ROOM, { url: "https://gif.zdn.vn/g.gif" }, 1000, {}, encryptedRoom());
+    await bridgeInboundGif(intent, ROOM, { url: "https://gifv.zdn.vn/g.mp4" }, 1000, {}, encryptedRoom());
+
+    for (const call of sendMessage.mock.calls) {
+      expect(call[1]).not.toHaveProperty("url");
+      expectEncryptedUpload(uploads, call[1].file, Buffer.from(PNG));
+    }
+    expect(sendMessage.mock.calls.map((c) => c[1].msgtype)).toEqual(["m.image", "m.video"]);
+  });
+
+  it("sticker: m.sticker with `file`; the plain and encrypted caches never cross, the encrypted one is reused", async () => {
+    const fetchMock = stubFetchByUrl({ "sticker.zdn.vn": fakeResponse(200, { "content-type": "image/webp" }) });
+    const { intent, uploads, uploadContent, sendEvent } = encryptedIntent();
+    const id = 987_654; // distinct from the bounded-cache test's ids
+
+    await bridgeInboundSticker(intent, "!plain:x", id, "https://sticker.zdn.vn/s.webp", 1000, {}, vi.fn(async () => false));
+    await bridgeInboundSticker(intent, ROOM, id, "https://sticker.zdn.vn/s.webp", 1000, {}, encryptedRoom());
+    await bridgeInboundSticker(intent, "!enc2:x", id, "https://sticker.zdn.vn/s.webp", 1000, {}, encryptedRoom());
+
+    const [plain, enc1, enc2] = sendEvent.mock.calls.map((c) => c[2]);
+    expect(plain).toMatchObject({ url: "mxc://beeper.local/enc1" }); // the plain upload
+    expect(enc1).not.toHaveProperty("url");
+    expectEncryptedUpload(uploads, enc1?.file, Buffer.from(PNG));
+    expect(enc2?.file).toEqual(enc1?.file); // second encrypted room re-uses the encrypted upload
+    expect(uploadContent).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(sendEvent.mock.calls.every((c) => c[1] === "m.sticker")).toBe(true);
+  });
+
+  it("fails closed: when the room's encryption state can't be read nothing is downloaded or uploaded", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const { intent, uploadContent, sendMessage } = encryptedIntent();
+    const broken = vi.fn(async () => {
+      throw new Error("state unavailable");
+    });
+
+    await expect(bridgeInboundPhoto(intent, ROOM, { url: "https://photo.zdn.vn/p.jpg" }, 1000, {}, broken)).rejects.toThrow("state unavailable");
+    await expect(bridgeInboundSticker(intent, ROOM, 1234, "https://sticker.zdn.vn/s.webp", 1000, {}, broken)).rejects.toThrow("state unavailable");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(uploadContent).not.toHaveBeenCalled();
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("unencrypted rooms keep plain `url` uploads with the real type and name", async () => {
+    stubFetchByUrl({ "f1.zdn.vn": fakeResponse(200, { "content-type": "application/pdf" }) });
+    const { intent, uploadContent, sendMessage } = encryptedIntent();
+    await bridgeInboundFile(intent, "!plain:x", { url: "https://f1.zdn.vn/file/abc", name: "a.pdf" }, 1000, {}, vi.fn(async () => false));
+    expect(uploadContent).toHaveBeenCalledWith(Buffer.from(PNG), { type: "application/pdf", name: "a.pdf" });
+    expect(sendMessage.mock.calls[0]?.[1]).toMatchObject({ url: "mxc://beeper.local/enc1" });
+    expect(sendMessage.mock.calls[0]?.[1]).not.toHaveProperty("file");
   });
 });
 

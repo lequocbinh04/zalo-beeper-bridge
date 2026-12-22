@@ -244,6 +244,46 @@ describe("InboundHandler media rendering", () => {
     });
   });
 
+  it("passes the room-encryption check to every media kind: uploads become encrypted attachments", async () => {
+    const deps = makeDeps(store);
+    const sendEvent = vi.fn(async (_room: string, _type: string, _content: Record<string, unknown>) => ({ event_id: "$sticker" }));
+    const matrixClient = { doRequest: vi.fn() };
+    Object.assign(deps.intent, { sendEvent, matrixClient });
+    const isRoomEncrypted = vi.fn(async () => true);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: URL | string) => ({
+        ok: true,
+        status: 200,
+        headers: { get: (n: string) => (n !== "content-type" ? null : String(url).includes("video") ? "video/mp4" : "image/png") },
+        body: { async *[Symbol.asyncIterator]() { yield new Uint8Array([1, 2, 3]); } },
+      })),
+    );
+    const handler = new InboundHandler({ ...deps, isRoomEncrypted, resolveStickerUrl: async () => "https://s.zdn.vn/st.png" });
+    const kinds: ZaloContent[] = [
+      { kind: "photo", url: "https://p.zdn.vn/a.png" },
+      { kind: "sticker", id: 77, catId: 1 },
+      { kind: "video", url: "https://video.zdn.vn/v.mp4", width: 1, height: 1, durationMs: 1 },
+      { kind: "voice", url: "https://voice.zdn.vn/v.m4a", durationMs: 1 },
+      { kind: "file", url: "https://f.zdn.vn/f", name: "f.pdf" },
+      { kind: "gif", url: "https://g.zdn.vn/g.gif" },
+    ];
+    kinds.forEach((content, i) => handler.handle(withContent(peerText(`m-enc${i}`, ""), content)));
+    await vi.waitFor(() => expect(store.hasMessage(`m-enc${kinds.length - 1}`)).toBe(true));
+
+    expect(isRoomEncrypted).toHaveBeenCalledTimes(kinds.length);
+    expect(isRoomEncrypted).toHaveBeenCalledWith(matrixClient, ROOM);
+    const posted = [...deps.intent.sendMessage.mock.calls.map((c) => c[1]), ...sendEvent.mock.calls.map((c) => c[2])];
+    expect(posted).toHaveLength(kinds.length);
+    for (const content of posted) {
+      expect(content).not.toHaveProperty("url");
+      expect(content.file).toMatchObject({ v: "v2", url: expect.stringMatching(/^mxc:/) });
+    }
+    for (const call of deps.intent.uploadContent.mock.calls as unknown as Array<[Buffer, { type?: string; name?: string }]>) {
+      expect(call[1]).toEqual({ type: "application/octet-stream" });
+    }
+  });
+
   it("renders a location as m.location with a geo URI", async () => {
     const deps = makeDeps(store);
     new InboundHandler(deps).handle(
