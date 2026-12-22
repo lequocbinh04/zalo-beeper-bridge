@@ -4,7 +4,7 @@
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { API } from "zca-js";
-import { ZaloClient, type ZaloRecallEvent } from "../zalo-client.ts";
+import { ZaloClient, parsePinnedConversationId, type ZaloRecallEvent } from "../zalo-client.ts";
 import type { RateLimiter } from "../rate-limiter.ts";
 import { ZaloUploadTimeoutError } from "../errors.ts";
 
@@ -436,5 +436,37 @@ describe("ZaloClient upload safety", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("ZaloClient pinned conversations", () => {
+  it("decodes Zalo's u<uid> / g<groupId> pin ids", () => {
+    expect(parsePinnedConversationId("u4399822674733002765")).toEqual({ threadId: "4399822674733002765", threadType: "user" });
+    expect(parsePinnedConversationId("g6129031862345678901")).toEqual({ threadId: "6129031862345678901", threadType: "group" });
+    for (const bad of ["4399822674733002765", "x123", "u", "g12a", "U123", "", 42, null]) {
+      expect(parsePinnedConversationId(bad)).toBeNull();
+    }
+  });
+
+  it("returns typed, prefix-stripped threads and skips unknown formats at debug level", async () => {
+    const debugLog = vi.fn();
+    const { client } = makeClient({ debugLog });
+    const api = { getPinConversations: vi.fn(async () => ({ conversations: ["u111", "g222", "x333", "u111", 444], version: 1 })) };
+    setApi(client, api as unknown as API);
+
+    expect(await client.getPinnedThreadIds()).toEqual([
+      { threadId: "111", threadType: "user" },
+      { threadId: "222", threadType: "group" },
+    ]);
+    expect(debugLog).toHaveBeenCalledTimes(2);
+    expect(debugLog).toHaveBeenCalledWith(expect.stringContaining('"x333"'));
+  });
+
+  it("returns [] when the pin list cannot be fetched", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { client } = makeClient();
+    setApi(client, { getPinConversations: vi.fn(async () => Promise.reject(new Error("down"))) } as unknown as API);
+    expect(await client.getPinnedThreadIds()).toEqual([]);
+    warn.mockRestore();
   });
 });

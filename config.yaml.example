@@ -7,6 +7,9 @@ matrix:
   port: 29350
   # Your Beeper Matrix ID — only this user may issue bot commands
   owner: "@<your-beeper-username>:beeper.com"
+  # Max ms a transaction's ack waits for its handlers (then they finish in the
+  # background). Keep it under bbctl proxy's 10s timeout. Default 8000.
+  # transactionAckTimeoutMs: 8000
 
 zalo:
   # zca-js session credentials (auto-created on QR login; chmod 600; NEVER commit)

@@ -1,8 +1,9 @@
-// SyncManager: history dispatch (dedup, historical flag, per-mode ordering) and the
-// bounded DM backfill over requestOldMessages pages.
+// SyncManager: pinned/group target selection, history dispatch (dedup, historical
+// flag, per-mode ordering) and the bounded DM backfill over requestOldMessages pages.
 import { describe, expect, it, vi } from "vitest";
 import { SyncManager, type SyncManagerDeps } from "../sync-manager.ts";
 import type { ZaloMessage } from "../../zalo/types.ts";
+import type { PinnedThread } from "../../zalo/zalo-client.ts";
 
 const NOW = Date.now();
 const HOUR = 3600_000;
@@ -11,12 +12,12 @@ function msg(msgId: string, timestamp: number, threadId = "peer1"): ZaloMessage 
   return { msgId, threadId, threadType: "user", senderId: threadId, timestamp, isSelf: false, content: { kind: "text", text: msgId } };
 }
 
-function setup(opts: { known?: string[]; oldest?: number | null; batch?: boolean; pages?: Array<ZaloMessage[] | null>; limits?: SyncManagerDeps["limits"] } = {}) {
+function setup(opts: { known?: string[]; oldest?: number | null; batch?: boolean; pages?: Array<ZaloMessage[] | null>; limits?: SyncManagerDeps["limits"]; pinned?: PinnedThread[]; groups?: string[] | null } = {}) {
   const handled: ZaloMessage[] = [];
   const pages = [...(opts.pages ?? [])];
   const zalo = {
-    getPinnedThreadIds: vi.fn(async () => []),
-    getAllGroupIds: vi.fn(async () => ["g1"]),
+    getPinnedThreadIds: vi.fn(async (): Promise<PinnedThread[]> => opts.pinned ?? []),
+    getAllGroupIds: vi.fn(async () => (opts.groups === undefined ? ["g1"] : opts.groups)),
     getUserProfile: vi.fn(async () => null),
     getGroupName: vi.fn(async () => "G"),
     getGroupHistory: vi.fn(async () => [msg("g-1", NOW - 2 * HOUR, "g1"), msg("g-2", NOW - HOUR, "g1")]),
@@ -36,7 +37,7 @@ function setup(opts: { known?: string[]; oldest?: number | null; batch?: boolean
     limits: opts.limits,
     paceMs: 0,
   };
-  return { sync: new SyncManager(deps), handled, zalo, notePending: deps.notePending as ReturnType<typeof vi.fn> };
+  return { sync: new SyncManager(deps), handled, zalo, portals: deps.portals as unknown as { getOrCreatePortal: ReturnType<typeof vi.fn> }, notePending: deps.notePending as ReturnType<typeof vi.fn> };
 }
 
 describe("SyncManager.dispatchHistory", () => {
@@ -123,5 +124,44 @@ describe("SyncManager.run — DM backfill", () => {
     const { sync, handled } = setup({ limits: { dmMaxMessages: 0 } });
     await sync.run();
     expect(handled.filter((m) => m.threadId === "g1").map((m) => [m.msgId, m.historical])).toEqual([["g-1", true], ["g-2", true]]);
+  });
+});
+
+describe("SyncManager.run — targets", () => {
+  it("syncs pinned DMs and groups by their decoded type, without duplicating a pinned top group", async () => {
+    const { sync, zalo, portals } = setup({
+      limits: { dmMaxMessages: 0, groupMessages: 0 },
+      pinned: [
+        { threadId: "4399822674733002765", threadType: "user" },
+        { threadId: "777", threadType: "group" }, // pinned group outside the top-N list
+        { threadId: "g1", threadType: "group" },
+      ],
+    });
+    const summary = await sync.run();
+
+    expect(zalo.getUserProfile).toHaveBeenCalledTimes(1);
+    expect(zalo.getUserProfile).toHaveBeenCalledWith("4399822674733002765"); // the raw uid, never "u…"
+    const created = portals.getOrCreatePortal.mock.calls.map((c) => {
+      const ctx = c[0] as { threadId: string; threadType: string; senderId: string };
+      return [ctx.threadId, ctx.threadType, ctx.senderId];
+    });
+    expect(created).toEqual([
+      ["4399822674733002765", "user", "4399822674733002765"],
+      ["777", "group", ""],
+      ["g1", "group", ""],
+    ]);
+    expect(summary).toContain("3/3 conversations (3 pinned");
+  });
+
+  it("still syncs pinned conversations when the group list cannot be fetched", async () => {
+    const { sync, portals } = setup({
+      limits: { dmMaxMessages: 0, groupMessages: 0 },
+      groups: null,
+      pinned: [{ threadId: "555", threadType: "group" }],
+    });
+    const summary = await sync.run();
+    expect(portals.getOrCreatePortal).toHaveBeenCalledTimes(1);
+    expect(portals.getOrCreatePortal).toHaveBeenCalledWith(expect.objectContaining({ threadId: "555", threadType: "group" }));
+    expect(summary).toContain("could not fetch the group list");
   });
 });

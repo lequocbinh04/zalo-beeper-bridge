@@ -38,22 +38,103 @@ interface PatchedAppService {
 }
 
 // ---------------------------------------------------------------------------
-// Deferred transaction acking.
+// Deferred transaction acking, bounded per transaction.
 // Stock matrix-appservice sends `res.send({})` the moment it has emitted the events,
 // BEFORE consumer handlers run: a crash mid-send loses the message with no retry
 // (the homeserver saw a 200 and will never redeliver). The patched onTransaction
-// below keeps message/reaction transactions unacked until their handlers finish,
-// so a proxy retry (or a post-crash redelivery) replays them. Ephemeral traffic
-// (receipts/typing) is still acked immediately — losing one is harmless, and
-// holding the ack would stall rooms behind slow handlers.
+// below holds the ack while the transaction's handlers run — but only up to a
+// per-transaction deadline: bbctl proxy (v0.15) gives each forwarded transaction a
+// 10s HTTP client timeout, and a timed-out transaction is redelivered by hungryserv
+// and stalls the Matrix→bridge pipeline behind it. Past the deadline the transaction
+// is acked and its handlers keep running in the background (errors are logged).
+// Ephemeral traffic (receipts/typing) never holds the ack.
 // ---------------------------------------------------------------------------
 
-/** Registered by createBridge; runs the message-event handlers for one transaction. */
-type InboundTxnHook = (body: TxnBody) => Promise<void>;
-let txnAckHook: InboundTxnHook | null = null;
+/** Default ack deadline (matrix.transactionAckTimeoutMs): safely under bbctl proxy's 10s. */
+export const TXN_ACK_DEADLINE_MS = 8_000;
 
-export function setTransactionAckHook(hook: InboundTxnHook | null): void {
+/** How the transaction hook reports progress on one transaction. */
+export interface TxnProcessing {
+  /** Settles once the transaction's E2EE crypto intake has run (at once without E2EE).
+   * The ack never goes out before this, deadline or not. */
+  cryptoIntake: Promise<void>;
+  /** Settles once every event in the transaction has been through its handler. */
+  done: Promise<void>;
+}
+
+/** Registered by createBridge; starts the handlers for one transaction. */
+export type InboundTxnHook = (body: TxnBody) => TxnProcessing;
+let txnAckHook: InboundTxnHook | null = null;
+let txnAckDeadlineMs = TXN_ACK_DEADLINE_MS;
+
+export function setTransactionAckHook(hook: InboundTxnHook | null, ackDeadlineMs = TXN_ACK_DEADLINE_MS): void {
   txnAckHook = hook;
+  txnAckDeadlineMs = ackDeadlineMs;
+}
+
+// Redelivery dedup. Upstream remembers only the LAST txnId, and only after processing;
+// with handlers outliving the ack, another transaction can arrive in between, so a
+// redelivery could run the same events twice. Track recent txnIds per AppService: a
+// copy whose original is still in flight waits for the original's ack, one already
+// acked is acked at once — neither runs the handlers again.
+const RECENT_TXN_CAP = 500;
+interface TxnRecord {
+  acked: boolean;
+  ack: Promise<void>;
+}
+const recentTxnsByAppService = new WeakMap<object, Map<string, TxnRecord>>();
+
+function recentTxnsOf(appService: object): Map<string, TxnRecord> {
+  let recent = recentTxnsByAppService.get(appService);
+  if (!recent) {
+    recent = new Map();
+    recentTxnsByAppService.set(appService, recent);
+  }
+  return recent;
+}
+
+function sendAck(res: TxnResponse): void {
+  try {
+    res.send({});
+  } catch {
+    // connection already gone — the proxy timed out and will retry the txnId
+  }
+}
+
+/** Resolves when the transaction may be acked: crypto intake done, and either every
+ * handler finished or the deadline (counted from receipt) passed. Never rejects. */
+async function readyToAck(hook: InboundTxnHook, body: TxnBody, txnId: string, deadlineMs: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<"deadline">((resolve) => {
+    timer = setTimeout(() => resolve("deadline"), deadlineMs);
+    timer.unref();
+  });
+  try {
+    let processing: TxnProcessing;
+    try {
+      processing = hook(body);
+    } catch (err) {
+      console.error("[matrix] inbound transaction hook failed (acking anyway to avoid a poison-message loop):", err);
+      return;
+    }
+    // Room keys must be in the Olm machine before hungryserv considers the transaction
+    // delivered — the deadline never cuts the crypto intake short.
+    await processing.cryptoIntake.catch((err: unknown) => console.error("[e2ee] transaction crypto intake failed:", err));
+    // A handler error must still ack (the proxy would otherwise redeliver the same
+    // transaction forever — a poison-message loop); it is logged and the event dropped.
+    const finished = processing.done.then(
+      () => "done" as const,
+      (err: unknown) => {
+        console.error("[matrix] inbound handler failed (transaction acked anyway to avoid a poison-message loop):", err);
+        return "done" as const;
+      },
+    );
+    if ((await Promise.race([finished, deadline])) === "deadline") {
+      console.warn(`[matrix] transaction ${txnId}: handlers still running after ${deadlineMs}ms — acking now (bbctl proxy times out at 10s); they continue in the background`);
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 appServiceProto.onTransaction = function patchedOnTransaction(this: PatchedAppService, req: TxnRequest, res: TxnResponse) {
@@ -77,33 +158,32 @@ appServiceProto.onTransaction = function patchedOnTransaction(this: PatchedAppSe
   }
   // Dedupe BEFORE processing: a proxy timeout retried while the first attempt is
   // still running must not run the handlers twice.
-  if (this.lastProcessedTxnId === txnId) {
-    res.send({}); // duplicate
+  const recent = recentTxnsOf(this);
+  const prior = recent.get(txnId);
+  if (prior) {
+    if (prior.acked) sendAck(res); // duplicate of a finished transaction
+    else void prior.ack.then(() => sendAck(res));
     return;
   }
   this.lastProcessedTxnId = txnId;
 
-  // Ephemeral (receipts/typing): emit + ack immediately.
+  // Ephemeral (receipts/typing): emitted synchronously, never held behind handlers.
   for (const event of body["de.sorunome.msc2409.ephemeral"] ?? []) {
     this.emit("ephemeral", event);
     if (event.type) this.emit(`ephemeral_type:${event.type}`, event);
   }
 
-  // Message/reaction traffic: respond only after the handlers finish. A handler
-  // error must still ack (the proxy would otherwise redeliver the same transaction
-  // forever — a poison-message loop); the error is logged and the event dropped.
-  void (async () => {
-    try {
-      await hook(body);
-    } catch (err) {
-      console.error("[matrix] inbound handler failed (acking anyway to avoid a poison-message loop):", err);
-    }
-    try {
-      res.send({});
-    } catch {
-      // connection already gone — the proxy timed out and will retry the txnId
-    }
-  })();
+  const record: TxnRecord = { acked: false, ack: Promise.resolve() };
+  record.ack = readyToAck(hook, body, txnId, txnAckDeadlineMs).then(() => {
+    record.acked = true;
+    sendAck(res);
+  });
+  recent.set(txnId, record);
+  while (recent.size > RECENT_TXN_CAP) {
+    const oldest = recent.keys().next();
+    if (oldest.done) break;
+    recent.delete(oldest.value);
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -140,7 +220,9 @@ function noteInboundTraffic(): void {
 // ---------------------------------------------------------------------------
 
 /** A hung Matrix call must not wedge a conversation's inbound queue forever: past the
- * timeout the slot is released (the handler promise keeps running in the background). */
+ * timeout the slot is released (the handler promise keeps running in the background).
+ * This only frees the queue — the transaction ack is bounded separately, and far
+ * sooner, by the ack deadline. */
 export const HANDLER_TIMEOUT_MS = 60_000;
 
 export function createInboundEventDispatcher(
@@ -214,42 +296,68 @@ export interface CreateBridgeOptions {
   crypto?: InboundCrypto;
 }
 
-/** Builds the deferred-ack hook body: crypto first, then per-event dispatch. */
+/**
+ * Builds the deferred-ack hook: crypto intake first, then per-event dispatch.
+ *
+ * Transactions are taken in strictly one at a time, in arrival order — crypto intake,
+ * decryption and the hand-off of each event to its dispatcher queue. So transaction
+ * N's room keys reach the Olm machine before N+1 decrypts, and each sender's events
+ * enter the dispatcher in transaction order even while an earlier transaction's
+ * handlers are still running past its ack. Intake never waits for handlers, so a slow
+ * one cannot hold up the next transaction.
+ */
 export function createTransactionHook(dispatch: (event: WeakEvent) => Promise<void>, options: Pick<CreateBridgeOptions, "isAppserviceUser" | "crypto"> = {}): InboundTxnHook {
   const crypto = options.crypto;
-  return async (body) => {
-    if (crypto) {
-      // Room keys usually arrive as to-device messages in the SAME transaction as the
-      // first message they unlock, so the Olm machine must see them before dispatch.
+  let intakeTail: Promise<void> = Promise.resolve();
+  return (body) => {
+    let markCryptoDone: () => void = () => undefined;
+    const cryptoIntake = new Promise<void>((resolve) => {
+      markCryptoDone = resolve;
+    });
+    const handlers: Array<Promise<void>> = [];
+    const intake = async (): Promise<void> => {
       try {
-        await crypto.processTransaction(body);
-      } catch (err) {
-        console.error("[e2ee] processing transaction crypto data failed:", err);
+        if (crypto) {
+          // Room keys usually arrive as to-device messages in the SAME transaction as the
+          // first message they unlock, so the Olm machine must see them before dispatch.
+          try {
+            await crypto.processTransaction(body);
+          } catch (err) {
+            console.error("[e2ee] processing transaction crypto data failed:", err);
+          }
+        }
+      } finally {
+        markCryptoDone();
       }
-    }
-    for (const event of body.events ?? []) {
-      // Echoes of the bridge's own posts (ghosts/bot) never reached the controller
-      // while Bridge.suppressEcho was in the path — keep it that way.
-      if (event.sender && options.isAppserviceUser?.(event.sender)) continue;
-      let toDispatch: WeakEvent | null = event;
-      if (crypto && event.type === "m.room.encrypted") {
-        toDispatch = await crypto.decryptEvent(event).catch((err: unknown) => {
-          console.error(`[e2ee] decrypting ${event.event_id} failed:`, err);
-          return null;
-        });
-        // null: queued until its room key arrives (dispatched via the late handler)
-        if (!toDispatch) continue;
+      for (const event of body.events ?? []) {
+        // Echoes of the bridge's own posts (ghosts/bot) never reached the controller
+        // while Bridge.suppressEcho was in the path — keep it that way.
+        if (event.sender && options.isAppserviceUser?.(event.sender)) continue;
+        let toDispatch: WeakEvent | null = event;
+        if (crypto && event.type === "m.room.encrypted") {
+          toDispatch = await crypto.decryptEvent(event).catch((err: unknown) => {
+            console.error(`[e2ee] decrypting ${event.event_id} failed:`, err);
+            return null;
+          });
+          // null: queued until its room key arrives (dispatched via the late handler)
+          if (!toDispatch) continue;
+        }
+        const label = `${toDispatch.type} ${toDispatch.event_id ?? ""} in ${toDispatch.room_id ?? "?"}`;
+        // One failing event must not drop the rest of the transaction
+        handlers.push(dispatch(toDispatch).catch((err: unknown) => console.error(`[matrix] inbound handler failed for ${label}:`, err)));
       }
-      await dispatch(toDispatch);
-    }
+    };
+    const run = intakeTail.then(intake);
+    intakeTail = run.catch(() => undefined);
+    return { cryptoIntake, done: run.then(async () => void (await Promise.all(handlers))) };
   };
 }
 
 export async function createBridge(config: BridgeConfig, onEvent: MatrixEventHandler, onEphemeral: MatrixEphemeralHandler, options: CreateBridgeOptions = {}): Promise<Bridge> {
   // Transaction events flow through the deferred-ack hook (see the patch above) so a
-  // crash mid-send is retried by the proxy instead of lost.
+  // crash mid-send is retried by the proxy instead of lost (within the ack deadline).
   const dispatchInbound = createInboundEventDispatcher(onEvent);
-  setTransactionAckHook(createTransactionHook(dispatchInbound, options));
+  setTransactionAckHook(createTransactionHook(dispatchInbound, options), config.matrix.transactionAckTimeoutMs);
   options.crypto?.setLateDecryptionHandler?.(dispatchInbound);
   setProxyReconnectListener(options.onProxyReconnected ?? null);
 
