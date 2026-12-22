@@ -19,7 +19,7 @@ const TTL_MS = 3_000;
 export const MEDIA_INFLIGHT_TTL_MS = 200_000;
 
 /** What an outbound media send comes back as through selfListen. */
-export type EchoMediaKind = "image" | "voice" | "video" | "file";
+export type EchoMediaKind = "image" | "voice" | "video" | "file" | "sticker";
 
 interface PendingEcho {
   text: string;
@@ -195,6 +195,8 @@ export function echoKindForContent(kind: ZaloContent["kind"]): EchoMediaKind | n
       return "video";
     case "file":
       return "file";
+    case "sticker": // a native Zalo sticker sent from Beeper (sendSticker)
+      return "sticker";
     default:
       return null;
   }

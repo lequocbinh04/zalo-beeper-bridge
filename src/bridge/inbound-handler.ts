@@ -177,7 +177,7 @@ export class InboundHandler {
         try {
           const url = await this.deps.resolveStickerUrl(msg.content.id);
           if (!url) throw new Error("sticker image unavailable");
-          const r = await bridgeInboundSticker(intent, portal.room_id, msg.content.id, url, this.deps.mediaMaxBytes, extra, this.deps.isRoomEncrypted);
+          const r = await bridgeInboundSticker(intent, portal.room_id, msg.content, url, this.deps.mediaMaxBytes, extra, this.deps.isRoomEncrypted);
           eventId = r.eventId;
         } catch {
           const r = await intent.sendMessage(portal.room_id, { msgtype: "m.notice", body: "[Zalo sticker]", ...extra });

@@ -6,7 +6,7 @@ export type ZaloThreadType = "user" | "group";
 export type ZaloContent =
   | { kind: "text"; text: string }
   | { kind: "photo"; url: string; thumbUrl?: string; width?: number; height?: number; caption?: string }
-  | { kind: "sticker"; id: number; catId: number }
+  | ({ kind: "sticker" } & ZaloStickerRef)
   // Media kinds below are derived from zca-js send payloads (sendVideo/sendVoice
   // msgInfo, uploadAttachment file params) — not yet confirmed against live
   // fixtures, so every optional field may legitimately be missing.
@@ -18,6 +18,14 @@ export type ZaloContent =
   | { kind: "contact"; name?: string; uid?: string; phone?: string }
   | { kind: "location"; latitude: number; longitude: number; title?: string; description?: string }
   | { kind: "unsupported"; msgType: string };
+
+/** What zca-js sendSticker needs to send a Zalo sticker again. `type` comes with live
+ * messages; phone-synced history rows lack it (getStickersDetail can fill it in). */
+export interface ZaloStickerRef {
+  id: number;
+  catId: number;
+  type?: number;
+}
 
 export interface ZaloMessage {
   msgId: string;
