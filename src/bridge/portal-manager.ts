@@ -186,6 +186,57 @@ export class PortalManager {
   }
 
   /**
+   * Bring the bridge bot into an encrypted portal it is missing from. DM portals are
+   * created by the peer's ghost and, before E2EE was enabled, never included the bot;
+   * once the user turns encryption on there, the owner's client shares room keys only
+   * with members' devices, so without this every message from Beeper is undecryptable.
+   * The DM ghost (room creator, a member) invites; group portals were created by the
+   * bot itself. Idempotent: a no-op when the bot is already joined; throws on failure
+   * so the caller can retry later. Non-portal rooms are ignored.
+   */
+  async ensureBotInPortal(roomId: string): Promise<void> {
+    const portal = this.store.getPortalByRoom(roomId);
+    if (!portal) return;
+    const botMxid = this.bridge.getBot().getUserId();
+    if (portal.thread_type === "user") {
+      const ghost = this.puppets.intentFor(portal.thread_id);
+      let joined: string[] = [];
+      try {
+        joined = await ghost.matrixClient.getJoinedRoomMembers(roomId);
+      } catch {
+        // membership probe failed — fall through to invite + join
+      }
+      if (joined.includes(botMxid)) return;
+      try {
+        await ghost.invite(roomId, botMxid);
+      } catch (err) {
+        // "already invited/joined" is fine; any real failure surfaces at the join below
+        console.warn(`[e2ee] inviting the bridge bot to ${roomId} as ${ghost.userId} failed:`, (err as Error).message);
+      }
+    }
+    await this.bridge.getIntent().join(roomId);
+    console.log(`[e2ee] bridge bot is now in encrypted portal ${roomId} (thread ${portal.thread_id}) and can receive room keys`);
+  }
+
+  /**
+   * Post a bridge status notice into a portal through an intent that is actually in
+   * the room: the bot when it can post there, else (DMs the bot is not in) the
+   * portal's ghost, the room creator and always a member.
+   */
+  async sendBridgeNotice(roomId: string, body: string): Promise<void> {
+    const content = { msgtype: "m.notice", body };
+    try {
+      await this.bridge.getIntent().sendMessage(roomId, content);
+      return;
+    } catch (err) {
+      const portal = this.store.getPortalByRoom(roomId);
+      if (portal?.thread_type !== "user") throw err;
+      console.warn(`[bridge] bot could not post a notice in ${roomId} (${(err as Error).message}); posting as the portal ghost`);
+      await this.puppets.intentFor(portal.thread_id).sendMessage(roomId, content);
+    }
+  }
+
+  /**
    * Group ghosts must be invited by the bot before their first send, and need a
    * per-room member profile — some clients render the bare MXID otherwise.
    */

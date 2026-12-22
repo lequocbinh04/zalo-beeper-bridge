@@ -63,6 +63,12 @@ describe("extractCryptoData", () => {
     expect(hasCryptoData(data)).toBe(false);
   });
 
+  it("reads an empty entry for our device as zero one-time keys left (mautrix omits zero counts)", () => {
+    const data = extractCryptoData({ device_one_time_keys_count: { [BOT]: { [DEV]: {} } } }, BOT, DEV);
+    expect(data.otkCounts).toEqual({ signed_curve25519: 0 });
+    expect(hasCryptoData(data)).toBe(true);
+  });
+
   it("is empty for an ordinary transaction", () => {
     const data = extractCryptoData({ events: [{ type: "m.room.message" }] }, BOT, DEV);
     expect(hasCryptoData(data)).toBe(false);

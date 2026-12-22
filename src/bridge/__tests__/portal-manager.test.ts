@@ -158,3 +158,68 @@ describe("PortalManager with e2ee.enabled", () => {
     expect(opts).not.toHaveProperty("initial_state");
   });
 });
+
+describe("PortalManager encrypted-portal helpers", () => {
+  const BRANDING = { name: "Zalo", logoPath: "assets/zalo-logo.png", networkId: "zalo", stateKey: "beeper.local/sh-zalo" };
+  const BOT = "@sh-zalobot:beeper.local";
+  const GHOST = "@sh-zalo_u1:beeper.local";
+
+  // Distinct bot and ghost intents (mockBridge returns one shared intent).
+  function splitBridge(joinedMembers: string[] = [GHOST, OWNER]) {
+    const mk = (userId: string) => ({
+      userId,
+      join: vi.fn(async () => undefined),
+      invite: vi.fn(async () => undefined),
+      sendMessage: vi.fn(async () => ({ event_id: "$n" })),
+      matrixClient: { getJoinedRoomMembers: vi.fn(async () => joinedMembers) },
+    });
+    const bot = mk(BOT);
+    const ghost = mk(GHOST);
+    const bridge = {
+      getIntent: vi.fn((userId?: string) => (userId === GHOST ? ghost : bot)),
+      getBot: vi.fn(() => ({ getUserId: () => BOT })),
+    } as unknown as Bridge;
+    return { bridge, bot, ghost };
+  }
+
+  it("has the DM ghost invite the bot, then joins the bot (portal encrypted after creation)", async () => {
+    store.insertPortal({ thread_id: "u1", thread_type: "user", room_id: "!dm:x", name: "Alice" });
+    const { bridge, bot, ghost } = splitBridge();
+    const portals = new PortalManager(bridge, store, new PuppetRegistry(bridge, store, "beeper.local"), OWNER, BRANDING, { encryption: true });
+    await portals.ensureBotInPortal("!dm:x");
+    expect(ghost.invite).toHaveBeenCalledWith("!dm:x", BOT);
+    expect(bot.join).toHaveBeenCalledWith("!dm:x");
+  });
+
+  it("does nothing when the bot is already in the DM", async () => {
+    store.insertPortal({ thread_id: "u1", thread_type: "user", room_id: "!dm:x", name: "Alice" });
+    const { bridge, bot, ghost } = splitBridge([GHOST, OWNER, BOT]);
+    const portals = new PortalManager(bridge, store, new PuppetRegistry(bridge, store, "beeper.local"), OWNER, BRANDING);
+    await portals.ensureBotInPortal("!dm:x");
+    expect(ghost.invite).not.toHaveBeenCalled();
+    expect(bot.join).not.toHaveBeenCalled();
+  });
+
+  it("throws when the bot cannot join (so the caller retries later) and ignores non-portal rooms", async () => {
+    store.insertPortal({ thread_id: "u1", thread_type: "user", room_id: "!dm:x", name: "Alice" });
+    const { bridge, bot } = splitBridge();
+    bot.join.mockRejectedValue(new Error("M_FORBIDDEN"));
+    const portals = new PortalManager(bridge, store, new PuppetRegistry(bridge, store, "beeper.local"), OWNER, BRANDING);
+    await expect(portals.ensureBotInPortal("!dm:x")).rejects.toThrow("M_FORBIDDEN");
+    await expect(portals.ensureBotInPortal("!not-a-portal:x")).resolves.toBeUndefined();
+    expect(bot.join).toHaveBeenCalledTimes(1);
+  });
+
+  it("posts bridge notices as the bot, falling back to the DM ghost when the bot is not in the room", async () => {
+    store.insertPortal({ thread_id: "u1", thread_type: "user", room_id: "!dm:x", name: "Alice" });
+    const { bridge, bot, ghost } = splitBridge();
+    bot.sendMessage.mockRejectedValueOnce(new Error("M_FORBIDDEN: not in room"));
+    const portals = new PortalManager(bridge, store, new PuppetRegistry(bridge, store, "beeper.local"), OWNER, BRANDING);
+    await portals.sendBridgeNotice("!dm:x", "could not decrypt");
+    expect(ghost.sendMessage).toHaveBeenCalledWith("!dm:x", { msgtype: "m.notice", body: "could not decrypt" });
+
+    await portals.sendBridgeNotice("!dm:x", "second");
+    expect(bot.sendMessage).toHaveBeenLastCalledWith("!dm:x", { msgtype: "m.notice", body: "second" });
+    expect(ghost.sendMessage).toHaveBeenCalledTimes(1);
+  });
+});

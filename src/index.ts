@@ -279,12 +279,16 @@ if (e2ee) {
   e2ee.setBotJoiner(async (roomId) => {
     await bridge.getIntent().join(roomId);
   });
+  // A portal encrypted after creation lacks the bot (it only joins portals created
+  // while E2EE was on): bring it in as soon as the room turns out to be encrypted.
+  e2ee.setEncryptedRoomHandler((roomId) => portals.ensureBotInPortal(roomId));
   e2ee.setUndecryptableHandler(async (event) => {
     if (event.sender !== config.matrix.owner) return;
-    await bridge.getIntent().sendMessage(event.room_id, {
-      msgtype: "m.notice",
-      body: "⚠️ The bridge could not decrypt one of your messages (its key never arrived), so it was not sent to Zalo. Please send it again.",
-    });
+    // Through an intent that is in the room (the bot may not be, in a DM portal)
+    await portals.sendBridgeNotice(
+      event.room_id,
+      "⚠️ The bridge could not decrypt one of your messages (its key never arrived), so it was not sent to Zalo. Please send it again.",
+    );
   });
   try {
     await e2ee.start({ asToken, botUserId: bridge.getBot().getUserId(), isAppserviceUser: (u) => appserviceUserFilter(u) });

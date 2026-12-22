@@ -208,6 +208,40 @@ describe.skipIf(!lib)("BridgeCrypto ⇄ Beeper client (real Rust OlmMachines)", 
     expect(crypto.rooms.peek("!new:beeper.local")).toEqual({ algorithm: "m.megolm.v1.aes-sha2" });
   });
 
+  it("tops up one-time keys when the server reports our entry as {} (count reached 0)", async () => {
+    await startBridge();
+    const uploadsWithKeys = () =>
+      server.log.filter((r) => r.user === BOT && r.path === "/_matrix/client/v3/keys/upload").length;
+    const before = uploadsWithKeys();
+    await crypto.processTransaction({ events: [], device_one_time_keys_count: { [BOT]: { [BOT_DEVICE]: {} } } });
+    await vi.waitFor(() => expect(uploadsWithKeys()).toBeGreaterThan(before));
+  });
+
+  it("asks for the bot to be brought into a room once it turns out to be encrypted", async () => {
+    await startBridge();
+    const onEncrypted = vi.fn(async (_roomId: string) => undefined);
+    crypto.setEncryptedRoomHandler(onEncrypted);
+    const encryptionEvent = { type: "m.room.encryption", state_key: "", room_id: "!dm:beeper.local", sender: OWNER, event_id: "$s1", origin_server_ts: 0, content: { algorithm: "m.megolm.v1.aes-sha2" } };
+    await crypto.processTransaction({ events: [encryptionEvent] });
+    await vi.waitFor(() => expect(onEncrypted).toHaveBeenCalledWith("!dm:beeper.local"));
+    await crypto.processTransaction({ events: [{ ...encryptionEvent, event_id: "$s2" }] });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(onEncrypted).toHaveBeenCalledTimes(1); // done for this run
+  });
+
+  it("also checks bot membership when an event cannot be decrypted, and retries a failed attempt later", async () => {
+    await startBridge();
+    const phone = await client(OWNER, "PHONE");
+    const onEncrypted = vi.fn(async (_roomId: string) => Promise.reject(new Error("invite forbidden")));
+    crypto.setEncryptedRoomHandler(onEncrypted);
+    const content = await phone.encrypt(ROOM, "m.room.message", { body: "no key for the bot" }, [OWNER]); // bot not a recipient
+    expect(await crypto.decryptEvent(encryptedEvent(OWNER, content, "$nokey1"))).toBeNull();
+    await vi.waitFor(() => expect(onEncrypted).toHaveBeenCalledWith(ROOM));
+    expect(await crypto.decryptEvent(encryptedEvent(OWNER, content, "$nokey2"))).toBeNull();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(onEncrypted).toHaveBeenCalledTimes(1); // failed → backing off, not hammering
+  });
+
   it("pulls the bridge bot into an encrypted room it is missing from", async () => {
     await startBridge();
     await client(OWNER, "PHONE");
@@ -303,6 +337,23 @@ describe.skipIf(!lib)("BridgeCrypto device setup (appservice login + on-disk sto
     crypto = await boot(fetchImpl);
     expect(crypto.deviceId).not.toBe(first);
     expect(server.deviceKeys.get(BOT)?.get(crypto.deviceId ?? "")).toBeTruthy();
+  });
+
+  it.each([
+    ["missing", (p: string) => fs.rmSync(p)],
+    ["corrupt", (p: string) => fs.writeFileSync(p, "{not json")],
+  ])("resets the crypto identity instead of crash-looping when device.json is %s", async (_label, damage) => {
+    const fetchImpl = fakeFetch();
+    crypto = await boot(fetchImpl);
+    const first = crypto.deviceId ?? "";
+    crypto.close();
+    damage(path.join(dir, "device.json")); // olm/ store still holds the old account
+
+    crypto = await boot(fetchImpl); // used to fail: "account in the store doesn't match"
+    expect(crypto.deviceId).not.toBe(first);
+    expect(logins.at(-1)?.device_id).toBeUndefined();
+    expect(server.deviceKeys.get(BOT)?.get(crypto.deviceId ?? "")).toBeTruthy();
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "device.json"), "utf8")).deviceId).toBe(crypto.deviceId);
   });
 
   it("uses ZALO_BRIDGE_E2EE_PASSPHRASE instead of writing store.key", async () => {

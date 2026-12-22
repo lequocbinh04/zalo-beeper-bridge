@@ -67,7 +67,11 @@ export function extractCryptoData(body: Body, userId: string, deviceId: string):
   const ours = forOurDevice<Record<string, unknown>>(otkMap, userId, deviceId);
   let otkCounts: Record<string, number> | null = null;
   if (ours && typeof ours === "object") {
-    otkCounts = {};
+    // mautrix-go's OTKCount marks its fields `omitempty`, so once the server has
+    // handed out all our one-time keys bbctl proxy forwards our entry as `{}`.
+    // The Rust machine only tops up when it SEES signed_curve25519 below target
+    // (`{}` changes nothing), so a present entry means "0 unless stated".
+    otkCounts = { signed_curve25519: 0 };
     for (const [alg, count] of Object.entries(ours)) {
       if (typeof count === "number" && Number.isFinite(count) && count >= 0) otkCounts[alg] = Math.floor(count);
     }

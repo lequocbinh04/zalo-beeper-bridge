@@ -75,6 +75,15 @@ export function loadOrCreatePassphrase(paths: CryptoStorePaths, env: NodeJS.Proc
   return generated;
 }
 
+/** True when the Olm store directory holds anything (an account for SOME device). */
+export function olmStoreExists(paths: CryptoStorePaths): boolean {
+  try {
+    return fs.readdirSync(paths.olmDir).length > 0;
+  } catch {
+    return false;
+  }
+}
+
 /** Forget the device: Olm store + device.json (the passphrase file is kept). */
 export function wipeDevice(paths: CryptoStorePaths): void {
   fs.rmSync(paths.olmDir, { recursive: true, force: true });
