@@ -164,9 +164,36 @@ describe("RecallHandler — loop prevention with Beeper redactions", () => {
     store.recordMessage("m10", ROOM, "$ev10", "outbound", null, null, OWN_UID);
 
     expect(handler.filterOwnerRedaction(redaction("$ev10"))).toBe(false); // → OutboundHandler recalls on Zalo
+    expect(handler.filterOwnerRedaction(redaction("$ev10"))).toBe(true); // redelivery while in flight
+    // the echo beats zalo.recall's response: ignored, and recorded as recalled
     expect(await handler.handleZaloRecall(recall("m10", { isSelf: true, actorId: OWN_UID }))).toBe("already-recalled");
     expect(clients.owner.doRequest).not.toHaveBeenCalled();
-    expect(handler.filterOwnerRedaction(redaction("$ev10"))).toBe(true); // transaction redelivery
+    handler.releaseOwnerRedaction(redaction("$ev10"));
+    expect(handler.filterOwnerRedaction(redaction("$ev10"))).toBe(true); // later redelivery
+  });
+
+  it("does not claim before the Zalo recall succeeds: a crash in between lets the redelivery retry", () => {
+    store.recordMessage("m11", ROOM, "$ev11", "outbound", null, null, OWN_UID);
+    const before = setup().handler;
+    expect(before.filterOwnerRedaction(redaction("$ev11"))).toBe(false);
+    expect(store.getRecallTarget("m11")?.recalled).toBe(false); // nothing persisted yet
+
+    // process restarts before zalo.recall ran: the redelivered redaction goes through again
+    const afterRestart = setup().handler;
+    expect(afterRestart.filterOwnerRedaction(redaction("$ev11"))).toBe(false);
+  });
+
+  it("a failed Zalo recall (released, never marked) is retried on redelivery; a succeeded one is not", () => {
+    const { handler } = setup();
+    store.recordMessage("m12", ROOM, "$ev12", "outbound", null, null, OWN_UID);
+
+    expect(handler.filterOwnerRedaction(redaction("$ev12"))).toBe(false);
+    handler.releaseOwnerRedaction(redaction("$ev12")); // OutboundHandler done, recall failed → no markRecalled
+    expect(handler.filterOwnerRedaction(redaction("$ev12"))).toBe(false); // retried
+
+    store.markRecalled("m12"); // OutboundHandler after a successful zalo.recall
+    handler.releaseOwnerRedaction(redaction("$ev12"));
+    expect(handler.filterOwnerRedaction(redaction("$ev12"))).toBe(true);
   });
 
   it("ignores non-redactions, non-owner senders and redactions of unbridged events", () => {

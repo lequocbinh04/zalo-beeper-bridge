@@ -457,6 +457,9 @@ export class OutboundHandler {
     try {
       // cliMsgId 0 is accepted by Zalo's undo endpoint (verified live: status 0)
       await this.deps.zalo.recall(portal.thread_id, portal.thread_type, target.zaloMsgId, target.cliMsgId ?? "0");
+      // Persist only now: Zalo's echo of this recall is then ignored, and a crash before
+      // this line leaves it unmarked so the redelivered redaction retries the recall
+      this.deps.store.markRecalled(target.zaloMsgId);
     } catch (err) {
       await this.notice(portal.room_id, `⚠ Zalo recall failed: ${(err as Error).message}`);
     }

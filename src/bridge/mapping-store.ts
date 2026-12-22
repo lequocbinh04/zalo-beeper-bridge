@@ -321,17 +321,12 @@ export class MappingStore {
     this.db.prepare("UPDATE message SET recalled = 0 WHERE zalo_msg_id = ?").run(zaloMsgId);
   }
 
-  /**
-   * Same claim keyed by the Matrix event (owner redaction arriving from Beeper).
-   * "claimed" = first to mark it, "already" = recalled before (a bridge-made
-   * redaction echoing back, or a redelivery), "unknown" = not a bridged message.
-   */
-  claimRecallByEventId(eventId: string): "claimed" | "already" | "unknown" {
-    const row = this.db.prepare("SELECT zalo_msg_id, recalled FROM message WHERE event_id = ?").get(eventId) as
-      | { zalo_msg_id: string; recalled: number }
-      | undefined;
-    if (!row) return "unknown";
-    return this.markRecalled(row.zalo_msg_id) ? "claimed" : "already";
+  /** Recall state of the Zalo message behind a Matrix event (owner redaction from Beeper). Read-only. */
+  getRecallTargetByEventId(eventId: string): RecallTarget | null {
+    const row = this.db
+      .prepare("SELECT zalo_msg_id, event_id, room_id, sender_id, direction, recalled FROM message WHERE event_id = ?")
+      .get(eventId) as RecallRow | undefined;
+    return row ? toRecallTarget(row) : null;
   }
 
   /**

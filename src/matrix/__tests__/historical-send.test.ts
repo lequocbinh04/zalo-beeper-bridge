@@ -78,9 +78,34 @@ describe("HistoricalSender feature detection", () => {
     expect(client.doRequest).toHaveBeenCalledTimes(1);
   });
 
-  it("treats a failed probe as unsupported for now (ts sends)", async () => {
-    const { sender } = makeSender(botClient({ versionsFail: true }));
+  it("retries a transient probe failure with backoff instead of downgrading on one blip", async () => {
+    const client = botClient({ batch: true });
+    const real = client.doRequest.getMockImplementation()!;
+    client.doRequest.mockImplementationOnce(async () => {
+      throw Object.assign(new Error("ECONNRESET"), { statusCode: undefined });
+    });
+    client.doRequest.mockImplementationOnce(async () => {
+      throw { statusCode: 502 };
+    });
+    client.doRequest.mockImplementation(real);
+    const sender = new HistoricalSender({ botClient: () => client, getOldestBridgedTs: () => null, recordZaloTs: vi.fn(), probeBackoffMs: [0, 0, 0] });
+    expect(await sender.supportsBatchSend()).toBe(true);
+    expect(client.doRequest.mock.calls.filter((c) => c[0] === "GET")).toHaveLength(3);
+  });
+
+  it("only falls back to ts sends once the backoff is exhausted, and re-probes soon after", async () => {
+    const client = botClient({ versionsFail: true });
+    const sender = new HistoricalSender({ botClient: () => client, getOldestBridgedTs: () => null, recordZaloTs: vi.fn(), probeBackoffMs: [0, 0] });
     expect(await sender.supportsBatchSend()).toBe(false);
+    expect(client.doRequest).toHaveBeenCalledTimes(3);
+  });
+
+  it("takes a real 4xx answer as definitive without retrying", async () => {
+    const client = { doRequest: vi.fn(async () => Promise.reject({ statusCode: 404 })) };
+    const sender = new HistoricalSender({ botClient: () => client, getOldestBridgedTs: () => null, recordZaloTs: vi.fn(), probeBackoffMs: [0, 0] });
+    expect(await sender.supportsBatchSend()).toBe(false);
+    expect(await sender.supportsBatchSend()).toBe(false);
+    expect(client.doRequest).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -266,5 +291,114 @@ describe("HistoricalSender in encrypted rooms (E2EE)", () => {
     const intent = fakeIntent();
     await sender.wrap(intent as unknown as Intent, { msgId: "e5", timestamp: 1 }).sendMessage(ROOM, { body: "hi" });
     expect(intent.matrixClient.doRequest).toHaveBeenCalledWith("PUT", expect.stringContaining("/send/m.room.message/zalo-hist-e5-0"), { ts: "1" }, { body: "hi" });
+  });
+});
+
+describe("HistoricalSender notifications (mautrix sendBatch policy)", () => {
+  const OWNER = "@owner:beeper.local";
+  const recent = () => Date.now() - 60_000; // missed during a short deploy
+  const old = () => Date.now() - 3 * 24 * 3600_000;
+
+  function notifySender(client: RawMatrixClient, oldest: number | null, ownerClient?: RawMatrixClient) {
+    return new HistoricalSender({
+      botClient: () => client,
+      getOldestBridgedTs: () => oldest,
+      recordZaloTs: vi.fn(),
+      ownerUserId: OWNER,
+      ownerClient: ownerClient ? () => ownerClient : undefined,
+      unreadThresholdMs: 24 * 3600_000,
+    });
+  }
+  const batchBody = (client: ReturnType<typeof botClient>) => client.doRequest.mock.calls.find((c) => c[0] === "POST")![3] as Record<string, unknown>;
+
+  it("a recent peer message appended after downtime pings (send_notification) and stays unread", async () => {
+    const client = botClient({ batch: true });
+    await notifySender(client, 1).wrap(fakeIntent() as unknown as Intent, { msgId: "n1", timestamp: recent() }).sendMessage(ROOM, { body: "hey" });
+    expect(batchBody(client)).toMatchObject({ forward: true, send_notification: true });
+    expect(batchBody(client)).not.toHaveProperty("mark_read_by");
+  });
+
+  it("the owner's own message is silent and marked read by the owner", async () => {
+    const client = botClient({ batch: true });
+    await notifySender(client, 1).wrap(fakeIntent(OWNER) as unknown as Intent, { msgId: "n2", timestamp: recent(), isSelf: true }).sendMessage(ROOM, { body: "me" });
+    expect(batchBody(client)).toMatchObject({ forward: true, send_notification: false, mark_read_by: OWNER });
+  });
+
+  it("history past the unread threshold, or from a quiet backfill, is silent and read", async () => {
+    const stale = botClient({ batch: true });
+    await notifySender(stale, 1).wrap(fakeIntent() as unknown as Intent, { msgId: "n3", timestamp: old() }).sendMessage(ROOM, { body: "old" });
+    expect(batchBody(stale)).toMatchObject({ send_notification: false, mark_read_by: OWNER });
+
+    const quiet = botClient({ batch: true });
+    const sender = notifySender(quiet, 1);
+    sender.notePending([{ msgId: "n4", timestamp: recent() }], { quiet: true });
+    await sender.wrap(fakeIntent() as unknown as Intent, { msgId: "n4", timestamp: recent() }).sendMessage(ROOM, { body: "sync" });
+    expect(batchBody(quiet)).toMatchObject({ send_notification: false, mark_read_by: OWNER });
+  });
+
+  it("backward inserts never ping, even when recent", async () => {
+    const client = botClient({ batch: true });
+    const ts = recent();
+    await notifySender(client, ts + 1).wrap(fakeIntent() as unknown as Intent, { msgId: "n5", timestamp: ts }).sendMessage(ROOM, { body: "before" });
+    expect(batchBody(client)).toMatchObject({ forward: false, send_notification: false });
+  });
+
+  it("?ts= path: read history gets an owner read receipt, unread and own history do not", async () => {
+    const owner = { doRequest: vi.fn(async () => ({})) };
+    const sender = notifySender(botClient({ batch: false }), null, owner);
+    await sender.wrap(fakeIntent() as unknown as Intent, { msgId: "n6", timestamp: old() }).sendMessage(ROOM, { body: "old" });
+    expect(owner.doRequest).toHaveBeenCalledWith("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(ROOM)}/receipt/m.read/${encodeURIComponent("$ts-sent")}`, null, {});
+
+    owner.doRequest.mockClear();
+    await sender.wrap(fakeIntent() as unknown as Intent, { msgId: "n7", timestamp: recent() }).sendMessage(ROOM, { body: "new" });
+    await sender.wrap(fakeIntent(OWNER) as unknown as Intent, { msgId: "n8", timestamp: old(), isSelf: true }).sendMessage(ROOM, { body: "mine" });
+    expect(owner.doRequest).not.toHaveBeenCalled();
+  });
+});
+
+describe("HistoricalSender batch_send refused (403)", () => {
+  it("falls back to ?ts= for that room and stops trying batch_send there", async () => {
+    const client = botClient({ batch: true, batchError: { statusCode: 403, body: { errcode: "M_FORBIDDEN" } } });
+    const { sender } = makeSender(client);
+    const intent = fakeIntent();
+
+    expect((await sender.wrap(intent as unknown as Intent, { msgId: "f1", timestamp: 1 }).sendMessage(ROOM, { body: "a" })).event_id).toBe("$ts-sent");
+    expect((await sender.wrap(intent as unknown as Intent, { msgId: "f2", timestamp: 2 }).sendMessage(ROOM, { body: "b" })).event_id).toBe("$ts-sent");
+
+    expect(client.doRequest.mock.calls.filter((c) => c[0] === "POST")).toHaveLength(1); // second message skipped batch
+    expect(intent.matrixClient.doRequest).toHaveBeenCalledTimes(2);
+    expect(await sender.supportsBatchSend()).toBe(true); // other rooms keep batch_send
+  });
+});
+
+describe("HistoricalSender reply links in backward history", () => {
+  it("links a reply sent before its quote (newest-first) to the quote's deterministic event id", async () => {
+    const client = botClient({ batch: true });
+    const { sender } = makeSender(client, 10_000);
+    sender.notePending([{ msgId: "q1", timestamp: 1_000 }, { msgId: "r1", timestamp: 2_000 }], { quiet: true });
+
+    await sender.wrap(fakeIntent() as unknown as Intent, { msgId: "r1", timestamp: 2_000, replyToMsgId: "q1" }).sendMessage(ROOM, { body: "reply" });
+
+    const event = (client.doRequest.mock.calls.find((c) => c[0] === "POST")![3] as { events: Array<{ content: Record<string, unknown> }> }).events[0]!;
+    expect(event.content["m.relates_to"]).toEqual({ "m.in_reply_to": { event_id: deterministicEventId(ROOM, "q1", 0, "zalo.me") } });
+  });
+
+  it("leaves replies alone when the quote is not part of the backfill, already linked, or on the ts route", async () => {
+    const batch = botClient({ batch: true });
+    const { sender } = makeSender(batch, 10_000);
+    sender.notePending([{ msgId: "r2", timestamp: 2_000 }], { quiet: true });
+    await sender.wrap(fakeIntent() as unknown as Intent, { msgId: "r2", timestamp: 2_000, replyToMsgId: "elsewhere" }).sendMessage(ROOM, { body: "x" });
+    const linked = { "m.in_reply_to": { event_id: "$known" } };
+    sender.notePending([{ msgId: "q3", timestamp: 1 }], { quiet: true });
+    await sender.wrap(fakeIntent() as unknown as Intent, { msgId: "r3", timestamp: 2, replyToMsgId: "q3" }).sendMessage(ROOM, { body: "y", "m.relates_to": linked });
+    const contents = batch.doRequest.mock.calls.filter((c) => c[0] === "POST").map((c) => (c[3] as { events: Array<{ content: Record<string, unknown> }> }).events[0]!.content);
+    expect(contents[0]).not.toHaveProperty("m.relates_to");
+    expect(contents[1]!["m.relates_to"]).toEqual(linked);
+
+    const ts = makeSender(botClient({ batch: false }), 10_000);
+    ts.sender.notePending([{ msgId: "q4", timestamp: 1 }], { quiet: true });
+    const intent = fakeIntent();
+    await ts.sender.wrap(intent as unknown as Intent, { msgId: "r4", timestamp: 2, replyToMsgId: "q4" }).sendMessage(ROOM, { body: "z" });
+    expect(intent.matrixClient.doRequest).toHaveBeenCalledWith("PUT", expect.any(String), { ts: "2" }, { body: "z" });
   });
 });

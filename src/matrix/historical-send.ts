@@ -23,6 +23,14 @@
 //     uses it when batch sending is unavailable). It keeps origin_server_ts but always
 //     appends, and it cannot suppress notifications.
 //
+// Notifications follow mautrix-go sendBatch (`SendNotification: !markRead && forceForward`):
+// an appended (forward) message notifies — e.g. a friend's message missed while the
+// bridge was down for a deploy — unless it is "read": the owner's own message, part of
+// a quiet backfill (the `sync` command), or older than the unread threshold
+// (mautrix isPastUnreadThreshold). Read messages set mark_read_by=owner; on the ?ts=
+// path (which cannot suppress a push) the owner sends a read receipt instead, like
+// mautrix sendLegacyBackfill's double-puppet MarkRead. Backward inserts never notify.
+//
 // E2EE: both are raw requests, so they bypass the MatrixClient.sendEvent choke point
 // (e2ee/outgoing.ts) and must encrypt themselves. In an encrypted room the content is
 // megolm-encrypted by the bot device first and goes out as m.room.encrypted, exactly
@@ -45,6 +53,10 @@ export interface HistoricalMessageRef {
   msgId: string;
   /** real Zalo send time, epoch millis */
   timestamp: number;
+  /** the account's own message — already read, never notifies */
+  isSelf?: boolean;
+  /** quoted message (reply link to a not-yet-sent message of the same backfill) */
+  replyToMsgId?: string;
 }
 
 export interface HistoricalSenderDeps {
@@ -59,11 +71,26 @@ export interface HistoricalSenderDeps {
   /** E2EE on (BridgeCrypto): encrypts history for encrypted rooms; returns null for
    * plaintext rooms and throws when the room's state is unknown (fail closed). */
   encryptor?: OutgoingEncryptor;
+  /** Owner MXID: mark_read_by for history that counts as read. */
+  ownerUserId?: string;
+  /** Owner (double-puppet) client: read receipts for read history on the ?ts= path. */
+  ownerClient?: () => RawMatrixClient;
+  /** History older than this counts as read (no push). 0 = never by age. Default 24h. */
+  unreadThresholdMs?: number;
+  /** Waits between /versions retries while the answer is unknown (tests shorten it). */
+  probeBackoffMs?: readonly number[];
   debugLog?: (message: string, ...args: unknown[]) => void;
 }
 
-/** A failed /versions probe is "unknown", not "unsupported" — probe again after this. */
-const PROBE_RETRY_MS = 5 * 60_000;
+/** Transient /versions failures are retried with backoff (holding history ~15s) before any downgrade. */
+const PROBE_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000] as const;
+/** Still unknown after the backoff: ts sends, but re-probe this soon rather than minutes later. */
+const UNKNOWN_RECHECK_MS = 30_000;
+const DEFAULT_UNREAD_THRESHOLD_MS = 24 * 3600_000;
+/** Bound on the dispatched-history registry (msgId → quiet), oldest evicted. */
+const PENDING_LIMIT = 5_000;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * mautrix-go GenerateDeterministicEventID: `$` + base64url(sha256(roomId \0 messageId \0 partId)) + `:` + server.
@@ -88,10 +115,24 @@ export function orderForBackfill<T extends HistoricalMessageRef>(messages: T[], 
   return [...older, ...newer];
 }
 
+type HttpError = { statusCode?: number; errcode?: string; body?: { errcode?: string } } | null;
+
 /** The endpoint itself is missing (vs. a transient/permission failure that must surface). */
 function isUnsupportedEndpoint(err: unknown): boolean {
-  const e = err as { statusCode?: number; errcode?: string; body?: { errcode?: string } } | null;
+  const e = err as HttpError;
   return e?.statusCode === 404 || e?.statusCode === 405 || e?.errcode === "M_UNRECOGNIZED" || e?.body?.errcode === "M_UNRECOGNIZED";
+}
+
+/** batch_send refused for this room — e.g. the bot is not a member (DM portals are ghost-created). */
+function isForbidden(err: unknown): boolean {
+  const e = err as HttpError;
+  return e?.statusCode === 403 || e?.errcode === "M_FORBIDDEN" || e?.body?.errcode === "M_FORBIDDEN";
+}
+
+/** A real answer from the server (4xx other than 429), as opposed to network/5xx/rate-limit noise. */
+function isDefinitiveFailure(err: unknown): boolean {
+  const status = (err as HttpError)?.statusCode;
+  return typeof status === "number" && status >= 400 && status < 500 && status !== 429;
 }
 
 export class HistoricalSender {
@@ -99,16 +140,41 @@ export class HistoricalSender {
   private readonly server: string;
   private batchSupport: { value: boolean; checkedAt: number; definitive: boolean } | null = null;
   private probe: Promise<boolean> | null = null;
+  /** Rooms where batch_send was refused (403): their history goes via ?ts= for this run. */
+  private readonly batchForbiddenRooms = new Set<string>();
+  /** Dispatched-but-maybe-unsent history: msgId → quiet. Feeds reply links + notification policy. */
+  private readonly pending = new Map<string, { quiet: boolean }>();
 
   constructor(deps: HistoricalSenderDeps) {
     this.deps = deps;
     this.server = deps.eventIdServer ?? "zalo.me";
   }
 
-  /** Feature detection via /versions; cached (a failed probe is retried later). */
+  /**
+   * Register history about to be queued (SyncManager.dispatchHistory). `quiet` marks a
+   * user-requested bulk backfill: read on arrival, no pushes. Also lets a backward
+   * reply link to a quoted message of the same backfill that is sent after it.
+   */
+  notePending(messages: readonly HistoricalMessageRef[], opts: { quiet: boolean }): void {
+    for (const msg of messages) {
+      this.pending.delete(msg.msgId); // re-insert at newest position
+      this.pending.set(msg.msgId, { quiet: opts.quiet });
+    }
+    while (this.pending.size > PENDING_LIMIT) {
+      const oldest = this.pending.keys().next();
+      if (oldest.done) break;
+      this.pending.delete(oldest.value);
+    }
+  }
+
+  /**
+   * Feature detection via /versions; a real answer is cached for the run. While the
+   * answer is unknown (network/5xx) the probe retries with backoff — history waits
+   * instead of being downgraded to out-of-order, notifying ?ts= sends by one blip.
+   */
   async supportsBatchSend(): Promise<boolean> {
     const cached = this.batchSupport;
-    if (cached && (cached.definitive || Date.now() - cached.checkedAt < PROBE_RETRY_MS)) return cached.value;
+    if (cached && (cached.definitive || Date.now() - cached.checkedAt < UNKNOWN_RECHECK_MS)) return cached.value;
     this.probe ??= this.probeVersions().finally(() => {
       this.probe = null;
     });
@@ -116,19 +182,49 @@ export class HistoricalSender {
   }
 
   private async probeVersions(): Promise<boolean> {
-    try {
-      const res = (await this.deps.botClient().doRequest("GET", "/_matrix/client/versions")) as {
-        unstable_features?: Record<string, unknown>;
-      } | null;
-      const value = res?.unstable_features?.[BATCH_SENDING_FEATURE] === true;
-      this.batchSupport = { value, checkedAt: Date.now(), definitive: true };
-      console.log(`[backfill] homeserver ${value ? "supports" : "does not advertise"} ${BATCH_SENDING_FEATURE}; history uses ${value ? "batch_send" : "ts-massaged sends"}`);
-      return value;
-    } catch (err) {
-      this.batchSupport = { value: false, checkedAt: Date.now(), definitive: false };
-      console.warn(`[backfill] /versions probe failed (${(err as Error).message ?? err}) — ts-massaged sends until re-probed`);
-      return false;
+    const backoff = this.deps.probeBackoffMs ?? PROBE_BACKOFF_MS;
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= backoff.length; attempt++) {
+      if (attempt > 0) await sleep(backoff[attempt - 1] ?? 0);
+      try {
+        const res = (await this.deps.botClient().doRequest("GET", "/_matrix/client/versions")) as {
+          unstable_features?: Record<string, unknown>;
+        } | null;
+        const value = res?.unstable_features?.[BATCH_SENDING_FEATURE] === true;
+        this.batchSupport = { value, checkedAt: Date.now(), definitive: true };
+        console.log(`[backfill] homeserver ${value ? "supports" : "does not advertise"} ${BATCH_SENDING_FEATURE}; history uses ${value ? "batch_send" : "ts-massaged sends"}`);
+        return value;
+      } catch (err) {
+        if (isDefinitiveFailure(err)) {
+          this.batchSupport = { value: false, checkedAt: Date.now(), definitive: true };
+          console.warn(`[backfill] /versions refused (HTTP ${(err as HttpError)?.statusCode}) — ts-massaged sends`);
+          return false;
+        }
+        lastError = err;
+      }
     }
+    // Still unknown after holding history through the backoff: keep it flowing via ?ts=,
+    // but re-probe soon so one bad minute doesn't decide a whole replay.
+    this.batchSupport = { value: false, checkedAt: Date.now(), definitive: false };
+    console.warn(`[backfill] /versions still failing (${(lastError as Error)?.message ?? lastError}) — ts-massaged sends, re-probing in ${UNKNOWN_RECHECK_MS / 1000}s`);
+    return false;
+  }
+
+  /** mautrix: read (no push, mark_read_by) when it's our own, a quiet backfill, or past the unread threshold. */
+  private countsAsRead(msg: HistoricalMessageRef): boolean {
+    if (msg.isSelf === true || this.pending.get(msg.msgId)?.quiet === true) return true;
+    const threshold = this.deps.unreadThresholdMs ?? DEFAULT_UNREAD_THRESHOLD_MS;
+    return threshold > 0 && Date.now() - msg.timestamp > threshold;
+  }
+
+  /**
+   * Backward history goes newest-first, so a reply is sent before the message it quotes
+   * and InboundHandler finds no event to link. When the quote is part of the same
+   * backfill, its batch_send event id is deterministic (part 0): link to it up front.
+   */
+  private linkPendingReply(roomId: string, content: Record<string, unknown>, msg: HistoricalMessageRef): Record<string, unknown> {
+    if (!msg.replyToMsgId || content["m.relates_to"] !== undefined || !this.pending.has(msg.replyToMsgId)) return content;
+    return { ...content, "m.relates_to": { "m.in_reply_to": { event_id: deterministicEventId(roomId, msg.replyToMsgId, 0, this.server) } } };
   }
 
   /**
@@ -163,21 +259,35 @@ export class HistoricalSender {
     // Same preconditions Intent.sendEvent establishes (both are cached no-ops when already true)
     await intent.ensureRegistered();
     await intent.join(roomId);
-    // Encrypt once, before choosing the route: both routes then carry the same sealed event
-    const sealed = await this.seal(intent, roomId, type, content);
+    const markRead = this.countsAsRead(msg);
+    const useBatch = !this.batchForbiddenRooms.has(roomId) && (await this.supportsBatchSend());
+    // Deterministic reply ids only exist on the batch route
+    const linked = useBatch ? this.linkPendingReply(roomId, content, msg) : content;
+    // Encrypt once, before sending: the ts fallback re-uses the same sealed event
+    const sealed = await this.seal(intent, roomId, type, linked);
     let eventId: string;
-    if (await this.supportsBatchSend()) {
+    if (useBatch) {
       try {
-        eventId = await this.batchSend(intent.userId, roomId, sealed.type, sealed.content, msg, part);
+        eventId = await this.batchSend(intent.userId, roomId, sealed.type, sealed.content, msg, part, markRead);
       } catch (err) {
-        if (!isUnsupportedEndpoint(err)) throw err;
-        // Advertised but not routed (proxy/old server): stop trying for this run
-        this.batchSupport = { value: false, checkedAt: Date.now(), definitive: true };
-        console.warn("[backfill] batch_send endpoint unavailable — falling back to ts-massaged sends");
-        eventId = await this.timestampedSend(intent, roomId, sealed.type, sealed.content, msg, part);
+        if (isUnsupportedEndpoint(err)) {
+          // Advertised but not routed (proxy/old server): stop trying for this run
+          this.batchSupport = { value: false, checkedAt: Date.now(), definitive: true };
+          console.warn("[backfill] batch_send endpoint unavailable — falling back to ts-massaged sends");
+        } else if (isForbidden(err)) {
+          // The bot is not in ghost-created (non-E2EE) DM portals; joining it would change
+          // the DM's membership, so this room's history goes through the sender's own client.
+          this.batchForbiddenRooms.add(roomId);
+          console.warn(`[backfill] batch_send forbidden in ${roomId} — ts-massaged sends there`);
+        } else {
+          throw err;
+        }
+        // A pre-linked reply id would dangle on the ts route: re-seal the original content
+        const fallback = linked === content ? sealed : await this.seal(intent, roomId, type, content);
+        eventId = await this.timestampedSend(intent, roomId, fallback.type, fallback.content, msg, part, markRead);
       }
     } else {
-      eventId = await this.timestampedSend(intent, roomId, sealed.type, sealed.content, msg, part);
+      eventId = await this.timestampedSend(intent, roomId, sealed.type, sealed.content, msg, part, markRead);
     }
     this.deps.recordZaloTs(msg.msgId, msg.timestamp);
     return { event_id: eventId };
@@ -201,6 +311,7 @@ export class HistoricalSender {
     content: Record<string, unknown>,
     msg: HistoricalMessageRef,
     part: number,
+    markRead: boolean,
   ): Promise<string> {
     // Older than everything bridged → insert before it. Anything else appends: a gap
     // in the middle of the timeline cannot be filled in place, but keeps its real time.
@@ -211,11 +322,13 @@ export class HistoricalSender {
       forward,
       // mautrix: a backward batch into an empty room is forward-filled instead
       forward_if_no_messages: !forward,
-      // History must never ping the owner's devices
-      send_notification: false,
+      // mautrix sendBatch: appended unread history pings (missed while the bridge was
+      // down); read history and backward inserts never do
+      send_notification: forward && !markRead,
+      ...(markRead && this.deps.ownerUserId ? { mark_read_by: this.deps.ownerUserId } : {}),
       events: [{ type, sender, origin_server_ts: msg.timestamp, event_id: eventId, room_id: roomId, content }],
     };
-    this.deps.debugLog?.(`[backfill] batch_send ${msg.msgId}#${part} → ${roomId} (${forward ? "forward" : "backward"}, ts ${msg.timestamp})`);
+    this.deps.debugLog?.(`[backfill] batch_send ${msg.msgId}#${part} → ${roomId} (${forward ? "forward" : "backward"}, ts ${msg.timestamp}, ${markRead ? "read" : "unread"})`);
     const res = (await this.deps.botClient().doRequest(
       "POST",
       `/_matrix/client/unstable/com.beeper.backfill/rooms/${encodeURIComponent(roomId)}/batch_send`,
@@ -233,6 +346,7 @@ export class HistoricalSender {
     content: Record<string, unknown>,
     msg: HistoricalMessageRef,
     part: number,
+    markRead: boolean,
   ): Promise<string> {
     // Deterministic txnId: a retried send of the same message part is deduplicated
     // by the homeserver instead of posting a duplicate.
@@ -242,6 +356,19 @@ export class HistoricalSender {
     const client = intent.matrixClient as unknown as RawMatrixClient;
     const res = (await client.doRequest("PUT", path, { ts: String(msg.timestamp) }, content)) as { event_id?: unknown } | null;
     if (typeof res?.event_id !== "string") throw new Error("homeserver returned no event_id for a historical send");
+    // ?ts= cannot suppress the push; for read history at least clear the unread state
+    // (own messages are read by definition — the owner sent them)
+    if (markRead && !msg.isSelf) await this.markReadAsOwner(roomId, res.event_id);
     return res.event_id;
+  }
+
+  private async markReadAsOwner(roomId: string, eventId: string): Promise<void> {
+    const owner = this.deps.ownerClient;
+    if (!owner) return;
+    try {
+      await owner().doRequest("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/receipt/m.read/${encodeURIComponent(eventId)}`, null, {});
+    } catch (err) {
+      console.warn(`[backfill] marking ${eventId} read failed:`, (err as Error).message ?? err);
+    }
   }
 }

@@ -54,6 +54,8 @@ export interface SyncManagerDeps {
   store: Pick<MappingStore, "hasMessage" | "getPortalByThread" | "getOldestBridgedTs">;
   /** batch_send support decides the dispatch order (HistoricalSender.supportsBatchSend) */
   supportsBatchSend: () => Promise<boolean>;
+  /** Registers queued history with the sender (HistoricalSender.notePending): quiet flag + reply links. */
+  notePending?: (messages: ZaloMessage[], opts: { quiet: boolean }) => void;
   limits?: Partial<BackfillLimits>;
   /** pause between Zalo calls (tests shorten it) */
   paceMs?: number;
@@ -87,7 +89,7 @@ export class SyncManager {
    * tombstoned by a recall), groups by thread and orders each thread for the send
    * mechanism in use. Returns how many messages were queued.
    */
-  async dispatchHistory(messages: ZaloMessage[]): Promise<number> {
+  async dispatchHistory(messages: ZaloMessage[], opts: { quiet?: boolean } = {}): Promise<number> {
     const { store, inbound } = this.deps;
     const byThread = new Map<string, ZaloMessage[]>();
     const seen = new Set<string>();
@@ -100,6 +102,9 @@ export class SyncManager {
     }
     if (byThread.size === 0) return 0;
     const batchSend = await this.deps.supportsBatchSend();
+    // quiet: a user-requested bulk backfill lands read, without pushes. The connect
+    // replay is not quiet — it carries messages missed while the bridge was down.
+    this.deps.notePending?.([...byThread.values()].flat(), { quiet: opts.quiet === true });
     let queued = 0;
     for (const [threadId, list] of byThread) {
       const roomId = store.getPortalByThread(threadId)?.room_id;
@@ -153,7 +158,7 @@ export class SyncManager {
           });
           if (this.limits.groupMessages > 0) {
             const history = await zalo.getGroupHistory(target.threadId, this.limits.groupMessages);
-            backfilled += await this.dispatchHistory(history);
+            backfilled += await this.dispatchHistory(history, { quiet: true });
           }
         }
         portalsEnsured++;
@@ -232,6 +237,6 @@ export class SyncManager {
       lastId = pageOldestId;
     }
     const newest = kept.sort((a, b) => b.timestamp - a.timestamp).slice(0, dmMaxMessages);
-    return { queued: await this.dispatchHistory(newest), pages, stopped };
+    return { queued: await this.dispatchHistory(newest, { quiet: true }), pages, stopped };
   }
 }
