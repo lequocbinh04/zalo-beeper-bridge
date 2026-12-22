@@ -51,12 +51,14 @@ describe("MappingStore recall state", () => {
   });
   afterEach(() => store.close());
 
-  it("claims a recall exactly once, by msgId or by event id", () => {
+  it("claims a recall exactly once; the event-id lookup only reads the state", () => {
     store.recordMessage("m1", "!r:x", "$e1", "outbound");
-    expect(store.claimRecallByEventId("$e1")).toBe("claimed");
-    expect(store.claimRecallByEventId("$e1")).toBe("already");
+    expect(store.getRecallTargetByEventId("$e1")).toMatchObject({ zaloMsgId: "m1", recalled: false });
+    expect(store.getRecallTargetByEventId("$e1")?.recalled).toBe(false); // reading never claims
+    expect(store.markRecalled("m1")).toBe(true);
     expect(store.markRecalled("m1")).toBe(false);
-    expect(store.claimRecallByEventId("$nope")).toBe("unknown");
+    expect(store.getRecallTargetByEventId("$e1")?.recalled).toBe(true);
+    expect(store.getRecallTargetByEventId("$nope")).toBeNull();
 
     store.clearRecalled("m1");
     expect(store.markRecalled("m1")).toBe(true);

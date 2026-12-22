@@ -32,10 +32,11 @@ function setup(opts: { known?: string[]; oldest?: number | null; batch?: boolean
       getOldestBridgedTs: () => opts.oldest ?? null,
     },
     supportsBatchSend: async () => opts.batch ?? true,
+    notePending: vi.fn(),
     limits: opts.limits,
     paceMs: 0,
   };
-  return { sync: new SyncManager(deps), handled, zalo };
+  return { sync: new SyncManager(deps), handled, zalo, notePending: deps.notePending as ReturnType<typeof vi.fn> };
 }
 
 describe("SyncManager.dispatchHistory", () => {
@@ -55,6 +56,21 @@ describe("SyncManager.dispatchHistory", () => {
     const ts = setup({ oldest: 25, batch: false });
     await ts.sync.dispatchHistory(input);
     expect(ts.handled.map((m) => m.msgId)).toEqual(["a", "b", "c", "d"]);
+  });
+});
+
+describe("SyncManager quiet vs. catch-up history", () => {
+  it("registers the connect replay as NOT quiet (missed messages may notify), only fresh messages", async () => {
+    const { sync, notePending } = setup({ known: ["b"] });
+    await sync.dispatchHistory([msg("a", 1), msg("b", 2)]);
+    expect(notePending).toHaveBeenCalledWith([expect.objectContaining({ msgId: "a" })], { quiet: false });
+  });
+
+  it("registers sync-command backfill (groups and DMs) as quiet", async () => {
+    const { sync, notePending } = setup({ pages: [[msg("401", NOW - HOUR)]] });
+    await sync.run();
+    expect(notePending.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(notePending.mock.calls.every((c) => (c[1] as { quiet: boolean }).quiet === true)).toBe(true);
   });
 });
 

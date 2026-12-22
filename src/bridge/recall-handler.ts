@@ -9,8 +9,9 @@
 //    claim the flag BEFORE redacting (plus a content marker and the redaction's
 //    event_id in bridgedEventIds), and filterOwnerRedaction() drops the echo.
 //  - Beeper redaction → OutboundHandler recalls on Zalo → Zalo echoes an isSelf undo.
-//    filterOwnerRedaction() claimed the flag when the redaction arrived, so the echoed
-//    undo loses the claim and is ignored.
+//    OutboundHandler sets the flag only once zalo.recall SUCCEEDED (a crash before that
+//    lets the redelivered redaction retry); while it runs the message is held in an
+//    in-memory in-flight set, so an echo that beats the recall's response is ignored too.
 import type { Bridge, WeakEvent } from "matrix-appservice-bridge";
 import { SELF_BRIDGE_MARKER } from "./outbound-handler.ts";
 import type { MappingStore, MessageDirection, RecallTarget } from "./mapping-store.ts";
@@ -41,6 +42,8 @@ export type RecallOutcome = "redacted" | "already-recalled" | "tombstoned" | "no
 
 export class RecallHandler {
   private readonly deps: RecallHandlerDeps;
+  /** Zalo msgIds whose Beeper-initiated recall is running in OutboundHandler right now. */
+  private readonly ownerRecallsInFlight = new Set<string>();
 
   constructor(deps: RecallHandlerDeps) {
     this.deps = deps;
@@ -64,8 +67,14 @@ export class RecallHandler {
       return "tombstoned";
     }
 
-    // Claim first: a duplicate undo, the echo of a Beeper-initiated recall, or our own
-    // redaction coming back all lose this claim.
+    if (this.ownerRecallsInFlight.has(target.zaloMsgId)) {
+      // Zalo's echo of a recall the owner started in Beeper (beat zalo.recall's response):
+      // the Matrix event is already redacted — record it, redact nothing.
+      store.markRecalled(target.zaloMsgId);
+      return "already-recalled";
+    }
+    // Claim first: a duplicate undo, the echo of a completed Beeper-initiated recall, or
+    // our own redaction coming back all lose this claim.
     if (!store.markRecalled(target.zaloMsgId)) return "already-recalled";
     if (!target.eventId) return "no-event";
 
@@ -78,18 +87,35 @@ export class RecallHandler {
   /**
    * Gate for owner redactions on their way to OutboundHandler. Returns true when the
    * event must be dropped: a redaction the bridge made itself (mirroring a Zalo recall),
-   * or a redelivery of one already handled. Otherwise it claims the recall — so the
-   * isSelf undo Zalo echoes back is ignored — and lets OutboundHandler recall on Zalo.
+   * an already-recalled message, or a redelivery while its recall is still running.
+   * Otherwise the message is marked in flight (until releaseOwnerRedaction) and
+   * OutboundHandler recalls it on Zalo — persisting "recalled" only on success.
    */
   filterOwnerRedaction(event: WeakEvent): boolean {
     if (event.type !== "m.room.redaction" || event.sender !== this.deps.ownerUserId) return false;
     const content = (event.content ?? {}) as Record<string, unknown>;
     if (content[SELF_BRIDGE_MARKER]) return true;
     if (event.event_id && this.deps.bridgedEventIds.has(event.event_id)) return true;
+    const target = this.targetOf(event);
+    if (!target) return false; // not a bridged message — OutboundHandler ignores it
+    if (target.recalled) return true; // our own redaction echoing back, or a completed recall's redelivery
+    if (this.ownerRecallsInFlight.has(target.zaloMsgId)) return true;
+    this.ownerRecallsInFlight.add(target.zaloMsgId);
+    return false;
+  }
+
+  /** Call once OutboundHandler finished with an owner redaction (success or not). */
+  releaseOwnerRedaction(event: WeakEvent): void {
+    if (event.type !== "m.room.redaction" || event.sender !== this.deps.ownerUserId) return;
+    const target = this.targetOf(event);
+    if (target) this.ownerRecallsInFlight.delete(target.zaloMsgId);
+  }
+
+  private targetOf(event: WeakEvent): RecallTarget | null {
+    const content = (event.content ?? {}) as Record<string, unknown>;
     // Room v11 moved `redacts` into content; older versions keep it top-level
     const redacts = (event as { redacts?: unknown }).redacts ?? content.redacts;
-    if (typeof redacts !== "string" || !redacts) return false;
-    return this.deps.store.claimRecallByEventId(redacts) === "already";
+    return typeof redacts === "string" && redacts ? this.deps.store.getRecallTargetByEventId(redacts) : null;
   }
 
   private async redact(target: RecallTarget & { eventId: string }, ev: ZaloRecallEvent): Promise<boolean> {

@@ -51,7 +51,10 @@ const configSchema = z.object({
     dmMaxAgeHours: z.number().positive().max(24 * 365).default(168),
     dmMaxPages: z.number().int().positive().max(50).default(5),
     pageTimeoutMs: z.number().int().positive().max(120_000).default(10_000),
-  }).default({ groupMessages: 30, dmMaxMessages: 100, dmMaxAgeHours: 168, dmMaxPages: 5, pageTimeoutMs: 10_000 }),
+    // Appended history older than this lands read and silent (mautrix unread_hours_threshold;
+    // shorter default because Zalo gives no per-chat read state). 0 = only own/sync history.
+    unreadHoursThreshold: z.number().min(0).max(24 * 365).default(24),
+  }).default({ groupMessages: 30, dmMaxMessages: 100, dmMaxAgeHours: 168, dmMaxPages: 5, pageTimeoutMs: 10_000, unreadHoursThreshold: 24 }),
   // End-to-bridge encryption (docs/e2ee-design.md). Off by default: the bridge then
   // behaves exactly as before. On: the bot gets a crypto device, encrypted rooms work
   // both ways, and NEW portals are created encrypted.

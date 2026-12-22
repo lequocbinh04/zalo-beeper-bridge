@@ -79,10 +79,14 @@ const bridge = await createBridge(
     // Portal rooms carry conversation traffic (outbound); everything else is bot commands
     if (event.room_id && store.isPortalRoom(event.room_id)) {
       // Owner redactions: drop the echo of a redaction the bridge made mirroring a Zalo
-      // recall (else it would be recalled on Zalo again); claim Beeper-made ones so the
-      // recall's isSelf echo from Zalo is ignored.
+      // recall (else it would be recalled on Zalo again); hold Beeper-made ones in flight
+      // while OutboundHandler recalls on Zalo, so the recall's isSelf echo is ignored.
       if (recalls.filterOwnerRedaction(event)) return;
-      await outbound.handle(event);
+      try {
+        await outbound.handle(event);
+      } finally {
+        recalls.releaseOwnerRedaction(event);
+      }
       return;
     }
     await handleBotEvent(ctx, event);
@@ -152,6 +156,10 @@ const historical = new HistoricalSender({
   debugLog,
   // Raw batch_send / ?ts= requests bypass the sendEvent choke point: encrypt them here
   encryptor: e2ee ?? undefined,
+  // Read history: mark_read_by (batch) / owner read receipt (?ts=); unread history notifies
+  ownerUserId: config.matrix.owner,
+  ownerClient: () => bridge.getIntent(config.matrix.owner).matrixClient as unknown as RawMatrixClient,
+  unreadThresholdMs: config.backfill.unreadHoursThreshold * 3600_000,
 });
 const portals = new PortalManager(bridge, store, puppets, config.matrix.owner, branding, { encryption: config.e2ee.enabled });
 const inbound = new InboundHandler({
@@ -199,6 +207,7 @@ const sync = new SyncManager({
   inbound,
   store,
   supportsBatchSend: () => historical.supportsBatchSend(),
+  notePending: (msgs, opts) => historical.notePending(msgs, opts),
   limits: {
     groupMessages: config.backfill.groupMessages,
     dmMaxMessages: config.backfill.dmMaxMessages,
