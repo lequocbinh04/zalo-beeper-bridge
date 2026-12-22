@@ -161,7 +161,7 @@ export async function handleBotEvent(ctx: BotCommandContext, event: WeakEvent): 
         await ctx.bridge.getIntent().sendText(event.room_id, "Sync unavailable — log in to Zalo first.");
         return true;
       }
-      await ctx.bridge.getIntent().sendText(event.room_id, "Syncing pinned conversations + top groups (paced to protect the account)...");
+      await ctx.bridge.getIntent().sendText(event.room_id, "Syncing pinned conversations + top groups, then backfilling recent group and DM history (paced to protect the account)...");
       const summary = await ctx.runSync();
       await ctx.bridge.getIntent().sendText(event.room_id, summary);
       return true;

@@ -6,6 +6,7 @@ import { emojiToZalo } from "./reaction-map.ts";
 import { loadCredentials, saveCredentials, clearCredentials } from "./credential-store.ts";
 import { normalizeZaloMessage } from "./event-normalizer.ts";
 import { ListenerManager } from "./listener-manager.ts";
+import { inspectRawFrame } from "./raw-frame-tap.ts";
 import { RateLimiter } from "./rate-limiter.ts";
 import type { RawZaloMessage, ZaloMention, ZaloMessage, ZaloQuotePayload, ZaloReactionEvent, ZaloSeenEvent, ZaloThreadType, ZaloTypingEvent } from "./types.ts";
 
@@ -21,6 +22,40 @@ export interface ZaloRecallEvent {
   isSelf: boolean;
   /** uid that performed the recall (own id when isSelf) */
   actorId: string;
+  /** set when the undo came from history (connect replay / history fetch), not live */
+  historical?: boolean;
+}
+
+/** Undo (recall) payload as zca-js builds it — also how undos look inside history. */
+interface RawUndo {
+  threadId?: string;
+  isGroup?: boolean;
+  isSelf?: boolean;
+  data?: {
+    msgId?: string | number;
+    cliMsgId?: string | number;
+    uidFrom?: string | number;
+    content?: { deleteMsg?: string | number; cliMsgId?: string | number };
+  };
+}
+
+function recallFromUndo(u: RawUndo | null | undefined): ZaloRecallEvent | null {
+  const msgId = String(u?.data?.content?.deleteMsg ?? u?.data?.msgId ?? "");
+  if (!u?.threadId || !msgId) return null;
+  return {
+    threadId: String(u.threadId),
+    threadType: u.isGroup ? "group" : "user",
+    msgId,
+    cliMsgId: String(u.data?.content?.cliMsgId ?? u.data?.cliMsgId ?? ""),
+    isSelf: u.isSelf === true,
+    actorId: String(u.data?.uidFrom ?? ""),
+  };
+}
+
+/** zca-js routes live undos by this marker (listen.js hasOwn(content, "deleteMsg")); history
+ * (old_messages, getGroupChatHistory) does not, so they would otherwise look like messages. */
+function isUndoContent(content: unknown): boolean {
+  return typeof content === "object" && content !== null && Object.hasOwn(content, "deleteMsg");
 }
 
 export interface ZaloClientOptions {
@@ -31,6 +66,8 @@ export interface ZaloClientOptions {
   onRecall?: (event: ZaloRecallEvent) => void;
   /** Inject a pre-built limiter (tests); defaults to a per-minute token bucket. */
   rateLimiter?: RateLimiter;
+  /** Debug sink (logging.level=debug): unsupported payloads + unhandled ws frames, for live capture. */
+  debugLog?: (message: string, ...args: unknown[]) => void;
 }
 
 interface ZaloClientEvents {
@@ -39,6 +76,8 @@ interface ZaloClientEvents {
   typing: [event: ZaloTypingEvent];
   reaction: [event: ZaloReactionEvent];
   recall: [event: ZaloRecallEvent];
+  /** Historical messages (connect replay), normalized, marked historical, oldest-first. */
+  history: [messages: ZaloMessage[]];
   connected: [];
   reconnecting: [attempt: number, delayMs: number];
   dead: [reason: string];
@@ -54,6 +93,8 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
   private readonly opts: ZaloClientOptions;
   private listenerState: ListenerState = "stopped";
   private loginInFlight = false;
+  /** One pending requestOldMessagesPage per thread type; its old_messages reply is routed here. */
+  private readonly oldMessageWaiters = new Map<ZaloThreadType, (messages: ZaloMessage[]) => void>();
 
   constructor(opts: ZaloClientOptions) {
     super();
@@ -151,18 +192,32 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
   startListening(): void {
     if (!this.api) throw new Error("Not logged in");
     this.listenerState = "reconnecting"; // until first "connected"
+    const api = this.api;
     this.api.listener.on("message", (raw) => {
       const normalized = normalizeZaloMessage(raw as unknown as RawZaloMessage);
+      if (normalized?.content.kind === "unsupported") this.opts.debugLog?.("[zalo] unsupported message payload:", JSON.stringify(raw));
       if (normalized) this.emit("message", normalized);
     });
-    // Zalo pushes recent messages per thread on connect — replay them through the
-    // same pipeline (store-level msgId dedup makes this idempotent across restarts)
-    this.api.listener.on("old_messages", (messages) => {
-      for (const raw of messages as unknown as RawZaloMessage[]) {
-        const normalized = normalizeZaloMessage(raw);
-        if (normalized) this.emit("message", normalized);
-      }
+    // Recent messages (cmd 510/511): pushed around connect, and the reply to
+    // requestOldMessages. They are HISTORY — bridged with their real timestamps via
+    // the "history" event, never as new messages. Store-level msgId dedup keeps
+    // replays idempotent across restarts.
+    this.api.listener.on("old_messages", (messages, type) => {
+      this.handleOldMessages(messages as unknown as RawZaloMessage[], type === ThreadType.Group ? "group" : "user");
     });
+    if (this.opts.debugLog) {
+      // Edit capture: log frames zca-js drops (see raw-frame-tap.ts). The socket is
+      // replaced on every reconnect, so re-attach on each "connected".
+      const debugLog = this.opts.debugLog;
+      let cipherKey: string | undefined;
+      api.listener.on("cipher_key", (key) => {
+        cipherKey = key;
+      });
+      api.listener.on("connected", () => {
+        const ws = (api.listener as unknown as { ws?: { on(event: "message", cb: (data: unknown) => void): unknown } | null }).ws;
+        ws?.on("message", (data) => void inspectRawFrame(data, cipherKey, debugLog));
+      });
+    }
     this.api.listener.on("seen_messages", (seenList) => {
       for (const seen of seenList as Array<{ type: number; threadId: string; data: { msgId: string; seenUids?: Array<string | number> } }>) {
         if (!seen?.data?.msgId) continue;
@@ -207,31 +262,49 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
     // payload whose content.deleteMsg names the recalled message. selfListen is
     // on, so own recalls (any device) arrive too — surfaced via isSelf.
     this.api.listener.on("undo", (undo) => {
-      const u = undo as unknown as {
-        threadId?: string;
-        isGroup?: boolean;
-        isSelf?: boolean;
-        data?: {
-          msgId?: string | number;
-          cliMsgId?: string | number;
-          uidFrom?: string | number;
-          content?: { deleteMsg?: string | number; cliMsgId?: string | number };
-        };
-      };
-      const msgId = String(u?.data?.content?.deleteMsg ?? u?.data?.msgId ?? "");
-      if (!u?.threadId || !msgId) return;
-      const event: ZaloRecallEvent = {
-        threadId: String(u.threadId),
-        threadType: u.isGroup ? "group" : "user",
-        msgId,
-        cliMsgId: String(u.data?.content?.cliMsgId ?? u.data?.cliMsgId ?? ""),
-        isSelf: u.isSelf === true,
-        actorId: String(u.data?.uidFrom ?? ""),
-      };
-      this.opts.onRecall?.(event);
-      this.emit("recall", event);
+      const event = recallFromUndo(undo as unknown as RawUndo);
+      if (event) this.emitRecall(event);
     });
     this.listenerManager.start(this.api);
+  }
+
+  private emitRecall(event: ZaloRecallEvent): void {
+    this.opts.onRecall?.(event);
+    this.emit("recall", event);
+  }
+
+  /** History batch → recalls + historical messages (oldest-first). */
+  private splitHistory(raws: RawZaloMessage[]): { messages: ZaloMessage[]; recalls: ZaloRecallEvent[] } {
+    const messages: ZaloMessage[] = [];
+    const recalls: ZaloRecallEvent[] = [];
+    for (const raw of raws) {
+      if (!raw?.data) continue;
+      if (isUndoContent(raw.data.content)) {
+        const recall = recallFromUndo({ threadId: raw.threadId, isGroup: raw.type === 1, isSelf: raw.isSelf, data: raw.data as RawUndo["data"] });
+        if (recall) recalls.push({ ...recall, historical: true });
+        continue;
+      }
+      const normalized = normalizeZaloMessage(raw);
+      if (!normalized) continue;
+      if (normalized.content.kind === "unsupported") this.opts.debugLog?.("[zalo] unsupported history payload:", JSON.stringify(raw));
+      messages.push({ ...normalized, historical: true });
+    }
+    messages.sort((a, b) => a.timestamp - b.timestamp);
+    return { messages, recalls };
+  }
+
+  private handleOldMessages(raws: RawZaloMessage[], threadType: ZaloThreadType): void {
+    const { messages, recalls } = this.splitHistory(raws ?? []);
+    this.opts.debugLog?.(`[zalo] old_messages (${threadType}): ${messages.length} messages, ${recalls.length} recalls`);
+    // Recalls first: a tombstone then keeps a recalled original from being posted at all
+    for (const recall of recalls) this.emitRecall(recall);
+    const waiter = this.oldMessageWaiters.get(threadType);
+    if (waiter) {
+      this.oldMessageWaiters.delete(threadType);
+      waiter(messages);
+      return;
+    }
+    if (messages.length) this.emit("history", messages);
   }
 
   stopListening(): void {
@@ -294,19 +367,56 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
     }
   }
 
-  /** Recent group history, normalized and sorted oldest-first (best-effort backfill). */
+  /**
+   * Recent group history, normalized, marked historical and sorted oldest-first
+   * (best-effort backfill). Undos inside the history are emitted as "recall" events
+   * rather than returned — they would otherwise surface as "unsupported" messages.
+   */
   async getGroupHistory(threadId: string, count = 30): Promise<ZaloMessage[]> {
     if (!this.api) return [];
+    await this.rateLimiter.acquire();
+    const api = this.api; // re-read AFTER the wait — logout mid-wait must not use a dead api
+    if (!api) return [];
     try {
-      const res = await this.api.getGroupChatHistory(threadId, count);
-      return (res.groupMsgs ?? [])
-        .map((raw) => normalizeZaloMessage(raw as unknown as RawZaloMessage))
-        .filter((m): m is ZaloMessage => m !== null)
-        .sort((a, b) => a.timestamp - b.timestamp);
+      const res = await api.getGroupChatHistory(threadId, count);
+      const { messages, recalls } = this.splitHistory((res.groupMsgs ?? []) as unknown as RawZaloMessage[]);
+      for (const recall of recalls) this.emitRecall(recall);
+      return messages;
     } catch (err) {
       console.warn(`getGroupChatHistory(${threadId}) failed:`, (err as Error).message);
       return [];
     }
+  }
+
+  /**
+   * One page of recent messages across ALL threads of a type (zca-js
+   * listener.requestOldMessages → ws cmd 510 user / 511 group; Zalo has no per-DM
+   * history API). The reply arrives as an old_messages event and is routed here
+   * instead of the "history" event; recalls in it are still emitted. Resolves null
+   * when not connected or on timeout. Pagination semantics of `lastMsgId` are not
+   * documented anywhere — callers must stop when a page brings nothing new.
+   */
+  async requestOldMessagesPage(threadType: ZaloThreadType, lastMsgId: string | null, timeoutMs = 10_000): Promise<ZaloMessage[] | null> {
+    if (!this.api || this.listenerState !== "connected") return null;
+    if (this.oldMessageWaiters.has(threadType)) throw new Error(`an old-messages request (${threadType}) is already in flight`);
+    await this.rateLimiter.acquire();
+    const api = this.api; // re-read AFTER the wait — logout mid-wait must not use a dead api
+    if (!api || this.listenerState !== "connected") return null;
+    return new Promise((resolve) => {
+      const done = (messages: ZaloMessage[] | null): void => {
+        clearTimeout(timer);
+        if (this.oldMessageWaiters.get(threadType) === done) this.oldMessageWaiters.delete(threadType);
+        resolve(messages);
+      };
+      const timer = setTimeout(() => done(null), timeoutMs);
+      this.oldMessageWaiters.set(threadType, done);
+      try {
+        api.listener.requestOldMessages(threadType === "group" ? ThreadType.Group : ThreadType.User, lastMsgId);
+      } catch (err) {
+        console.warn("requestOldMessages failed:", (err as Error).message);
+        done(null);
+      }
+    });
   }
 
   /** Group display name via zca-js getGroupInfo; null when unavailable. */

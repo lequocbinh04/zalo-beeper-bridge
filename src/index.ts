@@ -10,11 +10,13 @@ import { OutboundHandler } from "./bridge/outbound-handler.ts";
 import { PortalManager } from "./bridge/portal-manager.ts";
 import { PresenceHandler } from "./bridge/presence-handler.ts";
 import { assertGhostNamespace, PuppetRegistry } from "./bridge/puppet-registry.ts";
+import { RecallHandler } from "./bridge/recall-handler.ts";
 import { SyncManager } from "./bridge/sync-manager.ts";
 import { createBridge, startBridge } from "./matrix/appservice.ts";
 import { AVATAR_MAX_BYTES, createZaloStateMachine } from "./matrix/beeper-bridge-state.ts";
 import { fetchMediaCapped } from "./bridge/media-handler.ts";
 import { handleBotEvent, type BotCommandContext } from "./matrix/bot-commands.ts";
+import { HistoricalSender, type RawMatrixClient } from "./matrix/historical-send.ts";
 import { ensureNetworkIdentity } from "./matrix/network-branding.ts";
 import { ZaloClient } from "./zalo/zalo-client.ts";
 
@@ -30,10 +32,15 @@ try {
   console.warn(`could not create logs dir ${logsDir}:`, (err as Error).message);
 }
 
+// Debug sink for live protocol capture (unsupported payloads, unhandled ws frames —
+// e.g. a Zalo message edit, which no library documents). Contains message content.
+const debugLog = config.logging.level === "debug" ? (message: string, ...args: unknown[]) => console.debug(message, ...args) : undefined;
+
 const zalo = new ZaloClient({
   credsPath: config.zalo.credsPath,
   messagesPerMinute: config.zalo.messagesPerMinute,
   burst: config.zalo.burst,
+  debugLog,
 });
 
 const store = new MappingStore(config.bridge.dbPath);
@@ -52,6 +59,10 @@ const bridge = await createBridge(
   async (event) => {
     // Portal rooms carry conversation traffic (outbound); everything else is bot commands
     if (event.room_id && store.isPortalRoom(event.room_id)) {
+      // Owner redactions: drop the echo of a redaction the bridge made mirroring a Zalo
+      // recall (else it would be recalled on Zalo again); claim Beeper-made ones so the
+      // recall's isSelf echo from Zalo is ignored.
+      if (recalls.filterOwnerRedaction(event)) return;
       await outbound.handle(event);
       return;
     }
@@ -113,6 +124,13 @@ const branding = {
 const bridgedEventIds = new Set<string>();
 
 const puppets = new PuppetRegistry(bridge, store, config.matrix.domain, (uid) => zalo.getUserProfile(uid), bridgeAppId);
+// History keeps its real Zalo timestamp/order: batch_send when hungryserv advertises it, ?ts= otherwise
+const historical = new HistoricalSender({
+  botClient: () => bridge.getIntent().matrixClient as unknown as RawMatrixClient,
+  getOldestBridgedTs: (roomId) => store.getOldestBridgedTs(roomId),
+  recordZaloTs: (msgId, ts) => store.setZaloTimestamp(msgId, ts),
+  debugLog,
+});
 const portals = new PortalManager(bridge, store, puppets, config.matrix.owner, branding);
 const inbound = new InboundHandler({
   bridge,
@@ -126,6 +144,7 @@ const inbound = new InboundHandler({
   resolveStickerUrl: (stickerId) => zalo.getStickerImageUrl(stickerId),
   getOwnZaloId: () => zalo.ownId,
   bridgedEventIds,
+  wrapHistoricalIntent: (intent, msg) => historical.wrap(intent, msg),
 });
 
 const outbound = new OutboundHandler({
@@ -140,7 +159,29 @@ const outbound = new OutboundHandler({
   bridgedEventIds,
   ghostPrefix: puppets.ghostPrefix,
 });
-const sync = new SyncManager({ zalo, portals, inbound });
+const recalls = new RecallHandler({
+  bridge,
+  store,
+  puppets,
+  ownerUserId: config.matrix.owner,
+  getOwnZaloId: () => zalo.ownId,
+  bridgedEventIds,
+  debugLog,
+});
+const sync = new SyncManager({
+  zalo,
+  portals,
+  inbound,
+  store,
+  supportsBatchSend: () => historical.supportsBatchSend(),
+  limits: {
+    groupMessages: config.backfill.groupMessages,
+    dmMaxMessages: config.backfill.dmMaxMessages,
+    dmMaxAgeMs: config.backfill.dmMaxAgeHours * 3600_000,
+    dmMaxPages: config.backfill.dmMaxPages,
+    pageTimeoutMs: config.backfill.pageTimeoutMs,
+  },
+});
 ctx.runSync = () => sync.run();
 
 // Fail fast if computed ghost MXIDs cannot be registered under this appservice
@@ -188,6 +229,15 @@ zalo.on("dead", (reason) => {
   void zaloState.publishIfChanged();
 });
 zalo.on("message", (msg) => inbound.handle(msg));
+// Connect replay (old_messages): historical, deduped, ordered — never posted as new
+zalo.on("history", (msgs) => void sync.dispatchHistory(msgs).catch((err) => console.warn("history dispatch failed:", err)));
+// Recalls run in the thread's inbound queue so they never overtake the message they target
+zalo.on("recall", (ev) => {
+  void inbound.enqueue(ev.threadId, async () => {
+    const outcome = await recalls.handleZaloRecall(ev);
+    debugLog?.(`[recall] ${ev.msgId} (${ev.isSelf ? "self" : ev.actorId}${ev.historical ? ", historical" : ""}) → ${outcome}`);
+  }, `recall ${ev.msgId}`);
+});
 const presence = new PresenceHandler(store, puppets, zalo, config.matrix.owner, () => zalo.ownId);
 zalo.on("seen", (ev) => void presence.handleSeen(ev).catch((err) => console.warn("seen handling failed:", err)));
 // Typing mirroring disabled on request — re-enable by uncommenting:

@@ -31,6 +31,9 @@ export interface ZaloMessage {
   replyToMsgId?: string;
   /** @mentions in a group message (uid + position/length in the text) */
   mentions?: ZaloMention[];
+  /** true for history (connect replay, history sync): bridged with its real Zalo
+   * timestamp, in order, without notifications — not as a new message */
+  historical?: boolean;
 }
 
 export interface ZaloMention {

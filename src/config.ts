@@ -35,6 +35,15 @@ const configSchema = z.object({
   logging: z.object({
     level: z.enum(["debug", "info", "warn", "error"]).default("info"),
   }).default({ level: "info" }),
+  // History backfill run by the `sync` command. Zalo has no per-DM history API: DMs
+  // page through recent messages across ALL DMs, so both a count and an age bound apply.
+  backfill: z.object({
+    groupMessages: z.number().int().min(0).max(200).default(30),
+    dmMaxMessages: z.number().int().min(0).max(2000).default(100),
+    dmMaxAgeHours: z.number().positive().max(24 * 365).default(168),
+    dmMaxPages: z.number().int().positive().max(50).default(5),
+    pageTimeoutMs: z.number().int().positive().max(120_000).default(10_000),
+  }).default({ groupMessages: 30, dmMaxMessages: 100, dmMaxAgeHours: 168, dmMaxPages: 5, pageTimeoutMs: 10_000 }),
 });
 
 export type BridgeConfig = z.infer<typeof configSchema>;
