@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EchoSuppressor } from "../echo-suppressor.ts";
+import { echoKindForContent, EchoSuppressor, MEDIA_INFLIGHT_TTL_MS } from "../echo-suppressor.ts";
 
 describe("EchoSuppressor", () => {
   beforeEach(() => vi.useFakeTimers());
@@ -130,5 +130,88 @@ describe("EchoSuppressor", () => {
     echo.expect("t1", "hello");
     echo.cancel("t1", "hello");
     expect(echo.consume("t1", "hello")).toBe(false);
+  });
+
+  describe("media kinds (voice / video / file)", () => {
+    it("keeps kinds apart: a voice marker never swallows a phone-sent photo or file", () => {
+      const echo = new EchoSuppressor();
+      echo.expectMedia("t1", "voice");
+      expect(echo.consumeMedia("t1", "image", "m-photo")).toBe(false);
+      expect(echo.consumeMedia("t1", "file", "m-file")).toBe(false);
+      expect(echo.consumeMedia("t1", "voice", "m-voice")).toBe(true);
+    });
+
+    it("stays blind for the whole in-flight window (uploads happen inside the send)", () => {
+      const echo = new EchoSuppressor();
+      echo.expectMedia("t1", "file");
+      vi.advanceTimersByTime(60_000); // a slow multi-MB upload
+      expect(echo.consumeMedia("t1", "file", "m-file")).toBe(true);
+    });
+
+    it("expires after MEDIA_INFLIGHT_TTL_MS", () => {
+      const echo = new EchoSuppressor();
+      echo.expectMedia("t1", "video");
+      vi.advanceTimersByTime(MEDIA_INFLIGHT_TTL_MS + 1);
+      expect(echo.consumeMedia("t1", "video")).toBe(false);
+    });
+
+    it("settleMedia narrows a blind marker to the sent msgIds", () => {
+      const echo = new EchoSuppressor();
+      const token = echo.expectMedia("t1", "video");
+      echo.settleMedia("t1", "video", token, ["m-sent"]);
+      expect(echo.consumeMedia("t1", "video", "m-phone")).toBe(false); // phone-sent video survives
+      expect(echo.consumeMedia("t1", "video", "m-sent")).toBe(true);
+    });
+
+    it("settleMedia without msgIds keeps the marker blind only for the short window", () => {
+      const echo = new EchoSuppressor();
+      const token = echo.expectMedia("t1", "voice");
+      echo.settleMedia("t1", "voice", token, []);
+      vi.advanceTimersByTime(3_001);
+      expect(echo.consumeMedia("t1", "voice", "m-any")).toBe(false);
+    });
+
+    it("settleMedia is a no-op once the echo already consumed the marker", () => {
+      const echo = new EchoSuppressor();
+      const first = echo.expectMedia("t1", "file");
+      echo.expectMedia("t1", "file"); // a second, concurrent send
+      expect(echo.consumeMedia("t1", "file", "m-a")).toBe(true); // echo beat the send response
+      echo.settleMedia("t1", "file", first, ["m-a"]);
+      // the concurrent send's marker is untouched and still blind
+      expect(echo.consumeMedia("t1", "file", "m-b")).toBe(true);
+    });
+
+    it("cancelMedia removes exactly the failed send's marker", () => {
+      const echo = new EchoSuppressor();
+      const failed = echo.expectMedia("t1", "file");
+      const ok = echo.expectMedia("t1", "file");
+      echo.settleMedia("t1", "file", ok, ["m-ok"]);
+      echo.cancelMedia("t1", "file", failed);
+      expect(echo.consumeMedia("t1", "file", "m-phone")).toBe(false); // no blind marker left
+      expect(echo.consumeMedia("t1", "file", "m-ok")).toBe(true);
+    });
+
+    it("cancelMedia without a token drops the oldest marker", () => {
+      const echo = new EchoSuppressor();
+      echo.expectMedia("t1", "voice");
+      echo.cancelMedia("t1", "voice");
+      expect(echo.consumeMedia("t1", "voice")).toBe(false);
+    });
+
+    it("expectImage/consumeImage share the image kind with expectMedia", () => {
+      const echo = new EchoSuppressor();
+      echo.expectMedia("t1", "image");
+      expect(echo.consumeImage("t1", "m-photo")).toBe(true);
+    });
+  });
+
+  it("maps inbound content kinds to the outbound marker they consume", () => {
+    expect(echoKindForContent("photo")).toBe("image");
+    expect(echoKindForContent("gif")).toBe("image"); // Beeper GIF → image path → chat.gif
+    expect(echoKindForContent("voice")).toBe("voice");
+    expect(echoKindForContent("video")).toBe("video");
+    expect(echoKindForContent("file")).toBe("file");
+    expect(echoKindForContent("text")).toBeNull();
+    expect(echoKindForContent("location")).toBeNull();
   });
 });

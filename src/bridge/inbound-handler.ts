@@ -1,14 +1,24 @@
 // Inbound pipeline: ZaloMessage → dedup → puppet → portal → Matrix event.
 // Per-thread promise chains preserve message order (appservice-style concurrency
 // would otherwise interleave async sends within one conversation).
-import type { Bridge } from "matrix-appservice-bridge";
-import type { EchoSuppressor } from "./echo-suppressor.ts";
-import { bridgeInboundPhoto, bridgeInboundSticker } from "./media-handler.ts";
+import type { Bridge, Intent } from "matrix-appservice-bridge";
+import { echoKindForContent, type EchoSuppressor } from "./echo-suppressor.ts";
+import {
+  bridgeInboundFile,
+  bridgeInboundGif,
+  bridgeInboundPhoto,
+  bridgeInboundSticker,
+  bridgeInboundVideo,
+  bridgeInboundVoice,
+  formatBytes,
+  MediaTooLargeError,
+} from "./media-handler.ts";
 import { buildInboundMentions } from "./mentions.ts";
 import { SELF_BRIDGE_MARKER } from "./outbound-handler.ts";
 import type { MappingStore } from "./mapping-store.ts";
 import type { PortalManager } from "./portal-manager.ts";
 import type { PuppetRegistry } from "./puppet-registry.ts";
+import type { Transcoder } from "./transcode.ts";
 import type { ZaloMessage } from "../zalo/types.ts";
 
 export interface InboundHandlerDeps {
@@ -26,6 +36,8 @@ export interface InboundHandlerDeps {
   /** shared with OutboundHandler: event_ids the bridge posted as the owner
    * (own phone messages) so they are never sent back to Zalo (anti-loop). */
   bridgedEventIds: Set<string>;
+  /** ffmpeg wrapper for voice-note conversion (defaults to PATH binaries). */
+  transcoder?: Transcoder;
 }
 
 export class InboundHandler {
@@ -70,7 +82,9 @@ export class InboundHandler {
     // The echo's own msgId makes the match exact: a phone-typed message with the same
     // short text carries a DIFFERENT msgId and must not be swallowed as an echo.
     const isTextEcho = msg.isSelf && msg.content.kind === "text" && this.deps.echo.consume(msg.threadId, msg.content.text, msg.msgId);
-    const isMediaEcho = msg.isSelf && msg.content.kind === "photo" && this.deps.echo.consumeImage(msg.threadId, msg.msgId);
+    // Media echoes (photo/gif, voice, video, file) consume the marker of the matching kind
+    const echoKind = msg.isSelf ? echoKindForContent(msg.content.kind) : null;
+    const isMediaEcho = echoKind !== null && this.deps.echo.consumeMedia(msg.threadId, echoKind, msg.msgId);
     if (isTextEcho || isMediaEcho) {
       // The echo carries the cliMsgId our send response lacked (needed for recall)
       // and a full quotable payload (needed to reply to our own Beeper-sent message)
@@ -149,6 +163,76 @@ export class InboundHandler {
         }
         break;
       }
+      case "video": {
+        try {
+          const r = await bridgeInboundVideo(intent, portal.room_id, msg.content, this.deps.mediaMaxBytes, this.deps.transcoder, extra);
+          eventId = r.eventId;
+        } catch (err) {
+          eventId = await this.postMediaFallback(intent, portal.room_id, "video", msg.content.url, err, extra);
+        }
+        break;
+      }
+      case "voice": {
+        try {
+          const r = await bridgeInboundVoice(intent, portal.room_id, msg.content, this.deps.mediaMaxBytes, this.deps.transcoder, extra);
+          eventId = r.eventId;
+        } catch (err) {
+          eventId = await this.postMediaFallback(intent, portal.room_id, "voice message", msg.content.url, err, extra);
+        }
+        break;
+      }
+      case "file": {
+        try {
+          const r = await bridgeInboundFile(intent, portal.room_id, msg.content, this.deps.mediaMaxBytes, extra);
+          eventId = r.eventId;
+        } catch (err) {
+          eventId = await this.postMediaFallback(intent, portal.room_id, `file "${msg.content.name}"`, msg.content.url, err, extra);
+        }
+        break;
+      }
+      case "gif": {
+        try {
+          const r = await bridgeInboundGif(intent, portal.room_id, msg.content, this.deps.mediaMaxBytes, extra);
+          eventId = r.eventId;
+        } catch (err) {
+          eventId = await this.postMediaFallback(intent, portal.room_id, "GIF", msg.content.url, err, extra);
+        }
+        break;
+      }
+      case "link": {
+        const { url, title } = msg.content;
+        const body = title && !title.includes(url) ? `${title}\n${url}` : url;
+        const r = await intent.sendMessage(portal.room_id, { msgtype: "m.text", body, ...extra });
+        eventId = r.event_id;
+        break;
+      }
+      case "contact": {
+        const { name, phone } = msg.content;
+        const who = [name, phone].filter(Boolean).join(" · ");
+        const r = await intent.sendMessage(portal.room_id, {
+          msgtype: "m.text",
+          body: who ? `[Zalo contact card] ${who}` : "[Zalo contact card]",
+          ...extra,
+        });
+        eventId = r.event_id;
+        break;
+      }
+      case "location": {
+        const { latitude, longitude, title, description } = msg.content;
+        const geoUri = `geo:${latitude},${longitude}`;
+        const label = [title, description].filter(Boolean).join(" — ") || "Location";
+        const body = `${label}\nhttps://maps.google.com/?q=${latitude},${longitude}`;
+        const r = await intent.sendMessage(portal.room_id, {
+          msgtype: "m.location",
+          body,
+          geo_uri: geoUri,
+          "org.matrix.msc3488.location": { uri: geoUri, ...(title ? { description: title } : {}) },
+          "org.matrix.msc1767.text": body,
+          ...extra,
+        });
+        eventId = r.event_id;
+        break;
+      }
       case "unsupported": {
         const r = await intent.sendMessage(portal.room_id, {
           msgtype: "m.notice",
@@ -172,6 +256,36 @@ export class InboundHandler {
       msg.senderId,
       msg.rawMsgType ?? null,
     );
+  }
+
+  /**
+   * Media that can't be re-hosted still reaches Beeper as a link to the Zalo CDN
+   * copy: too big for mediaMaxBytes → a plain message with the link; any other
+   * failure → a notice with the reason (CDN links can expire, so best-effort).
+   */
+  private async postMediaFallback(
+    intent: Pick<Intent, "sendMessage">,
+    roomId: string,
+    what: string,
+    url: string,
+    err: unknown,
+    extra: Record<string, unknown>,
+  ): Promise<string> {
+    if (err instanceof MediaTooLargeError) {
+      const size = err.size ? ` (${formatBytes(err.size)})` : "";
+      const r = await intent.sendMessage(roomId, {
+        msgtype: "m.text",
+        body: `[Zalo ${what} too large to bridge${size}]\n${url}`,
+        ...extra,
+      });
+      return r.event_id;
+    }
+    const r = await intent.sendMessage(roomId, {
+      msgtype: "m.notice",
+      body: `[Zalo ${what} could not be bridged: ${(err as Error)?.message ?? String(err)}]\n${url}`,
+      ...extra,
+    });
+    return r.event_id;
   }
 
   private async intentForSender(msg: ZaloMessage, roomId: string) {

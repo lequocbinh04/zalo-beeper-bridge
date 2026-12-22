@@ -1,6 +1,17 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Intent } from "matrix-appservice-bridge";
-import { bridgeInboundSticker, downloadMatrixMedia, fetchMediaCapped } from "../media-handler.ts";
+import {
+  bridgeInboundFile,
+  bridgeInboundGif,
+  bridgeInboundSticker,
+  bridgeInboundVideo,
+  bridgeInboundVoice,
+  downloadMatrixMedia,
+  fetchMediaCapped,
+  formatBytes,
+  MediaTooLargeError,
+} from "../media-handler.ts";
+import type { Transcoder } from "../transcode.ts";
 
 const PNG = new TextEncoder().encode("png-bytes");
 
@@ -128,5 +139,196 @@ describe("sticker mxc cache bound", () => {
     // the most recently used sticker is still cached → no new upload
     await bridgeInboundSticker(intent, "!r:x", 250, "https://media.zdn.vn/s/250.png", 1000);
     expect(uploadContent).toHaveBeenCalledTimes(251);
+  });
+});
+
+function fakeIntent() {
+  const uploadContent = vi.fn(async (_buf: Buffer, opts?: { name?: string }) => `mxc://beeper.local/${opts?.name}`);
+  const sendMessage = vi.fn(async (_room: string, _content: Record<string, unknown>) => ({ event_id: "$media" }));
+  return { intent: { uploadContent, sendMessage } as unknown as Intent, uploadContent, sendMessage };
+}
+
+function fakeTranscoder(overrides: Partial<Record<keyof Transcoder, unknown>> = {}) {
+  return {
+    probe: vi.fn(async () => null),
+    toOggOpus: vi.fn(async () => null),
+    toM4aAac: vi.fn(async () => null),
+    toH264Mp4: vi.fn(async () => null),
+    extractThumbnail: vi.fn(async () => null),
+    ...overrides,
+  } as unknown as Transcoder & Record<"probe" | "toOggOpus" | "extractThumbnail", ReturnType<typeof vi.fn>>;
+}
+
+/** Routes fetches by URL substring → canned responses. */
+function stubFetchByUrl(routes: Record<string, Response>) {
+  const fetchMock = vi.fn(async (url: URL | string) => {
+    const key = Object.keys(routes).find((k) => String(url).includes(k));
+    if (!key) throw new Error(`unexpected fetch ${String(url)}`);
+    return routes[key]!;
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
+}
+
+describe("bridgeInboundVoice", () => {
+  it("transcodes to OGG/Opus and flags the event as an MSC3245 voice message", async () => {
+    stubFetchByUrl({ "voice.zdn.vn": fakeResponse(200, { "content-type": "audio/mp4" }) });
+    const { intent, uploadContent, sendMessage } = fakeIntent();
+    const tc = fakeTranscoder({
+      probe: vi.fn(async () => ({ durationMs: 3210 })),
+      toOggOpus: vi.fn(async () => Buffer.from("ogg-opus")),
+    });
+
+    await bridgeInboundVoice(intent, "!r:x", { url: "https://voice.zdn.vn/a.m4a" }, 1000, tc, { "com.zalo-bridge.self": true });
+
+    expect(tc.toOggOpus).toHaveBeenCalledWith(expect.any(Buffer), "m4a");
+    expect(uploadContent).toHaveBeenCalledWith(Buffer.from("ogg-opus"), { type: "audio/ogg", name: "zalo-voice.ogg" });
+    expect(sendMessage).toHaveBeenCalledWith("!r:x", {
+      msgtype: "m.audio",
+      body: "Voice message",
+      filename: "zalo-voice.ogg",
+      url: "mxc://beeper.local/zalo-voice.ogg",
+      info: { mimetype: "audio/ogg", size: 8, duration: 3210 },
+      "org.matrix.msc1767.audio": { duration: 3210 },
+      "org.matrix.msc3245.voice": {},
+      "com.zalo-bridge.self": true,
+    });
+  });
+
+  it("falls back to the original AAC file when ffmpeg fails, keeping the voice flags", async () => {
+    stubFetchByUrl({ "voice.zdn.vn": fakeResponse(200, { "content-type": "application/octet-stream" }) });
+    const { intent, sendMessage } = fakeIntent();
+    const tc = fakeTranscoder();
+
+    await bridgeInboundVoice(intent, "!r:x", { url: "https://voice.zdn.vn/a.m4a", durationMs: 1500 }, 1000, tc);
+
+    expect(tc.probe).not.toHaveBeenCalled(); // duration came with the payload
+    const content = sendMessage.mock.calls[0]?.[1];
+    expect(content).toMatchObject({
+      msgtype: "m.audio",
+      filename: "zalo-voice.m4a",
+      info: { mimetype: "audio/mp4", duration: 1500 },
+      "org.matrix.msc3245.voice": {},
+      "org.matrix.msc1767.audio": { duration: 1500 },
+    });
+  });
+
+  it("refuses up front when the declared size exceeds the cap", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const { intent } = fakeIntent();
+    const err = await bridgeInboundVoice(intent, "!r:x", { url: "https://voice.zdn.vn/a.m4a", size: 5000 }, 1000, fakeTranscoder()).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(MediaTooLargeError);
+    expect((err as MediaTooLargeError).size).toBe(5000);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("bridgeInboundVideo", () => {
+  it("posts m.video with payload metadata and the Zalo thumbnail", async () => {
+    stubFetchByUrl({
+      "video.zdn.vn": fakeResponse(200, { "content-type": "video/mp4" }),
+      "thumb.zdn.vn": fakeResponse(200, { "content-type": "image/jpeg" }),
+    });
+    const { intent, sendMessage } = fakeIntent();
+    const tc = fakeTranscoder();
+
+    await bridgeInboundVideo(
+      intent,
+      "!r:x",
+      { url: "https://video.zdn.vn/v.mp4", thumbUrl: "https://thumb.zdn.vn/t.jpg", width: 720, height: 1280, durationMs: 5500, caption: "clip" },
+      1000,
+      tc,
+    );
+
+    expect(tc.probe).not.toHaveBeenCalled();
+    expect(tc.extractThumbnail).not.toHaveBeenCalled();
+    expect(sendMessage).toHaveBeenCalledWith("!r:x", {
+      msgtype: "m.video",
+      body: "clip",
+      filename: "zalo-video.mp4",
+      url: "mxc://beeper.local/zalo-video.mp4",
+      info: {
+        mimetype: "video/mp4",
+        size: 9,
+        duration: 5500,
+        w: 720,
+        h: 1280,
+        thumbnail_url: "mxc://beeper.local/zalo-video-thumb.jpg",
+        thumbnail_info: { mimetype: "image/jpeg", size: 9 },
+      },
+    });
+  });
+
+  it("probes missing metadata and extracts a frame when there is no thumbnail", async () => {
+    stubFetchByUrl({ "video.zdn.vn": fakeResponse(200, { "content-type": "application/octet-stream" }) });
+    const { intent, sendMessage } = fakeIntent();
+    const tc = fakeTranscoder({
+      probe: vi.fn(async () => ({ durationMs: 4000, width: 640, height: 360 })),
+      extractThumbnail: vi.fn(async () => Buffer.from("jpeg")),
+    });
+
+    await bridgeInboundVideo(intent, "!r:x", { url: "https://video.zdn.vn/v.mp4" }, 1000, tc);
+
+    expect(tc.extractThumbnail).toHaveBeenCalledWith(expect.any(Buffer), "mp4");
+    expect(sendMessage.mock.calls[0]?.[1]).toMatchObject({
+      msgtype: "m.video",
+      body: "zalo-video.mp4",
+      info: { mimetype: "video/mp4", duration: 4000, w: 640, h: 360, thumbnail_info: { mimetype: "image/jpeg", size: 4 } },
+    });
+    expect(sendMessage.mock.calls[0]?.[1]).not.toHaveProperty("filename");
+  });
+
+  it("throws MediaTooLargeError when the streamed body exceeds the cap", async () => {
+    stubFetchByUrl({ "video.zdn.vn": fakeResponse(200, { "content-type": "video/mp4" }, [new Uint8Array(2000)]) });
+    const { intent } = fakeIntent();
+    await expect(bridgeInboundVideo(intent, "!r:x", { url: "https://video.zdn.vn/v.mp4" }, 1000, fakeTranscoder())).rejects.toBeInstanceOf(
+      MediaTooLargeError,
+    );
+  });
+});
+
+describe("bridgeInboundFile", () => {
+  it("posts m.file with the original name, inferring the mimetype from the extension", async () => {
+    stubFetchByUrl({ "f1.zdn.vn": fakeResponse(200, { "content-type": "application/octet-stream" }) });
+    const { intent, uploadContent, sendMessage } = fakeIntent();
+
+    await bridgeInboundFile(intent, "!r:x", { url: "https://f1.zdn.vn/file/abc", name: "Báo cáo.pdf", size: 9 }, 1000);
+
+    expect(uploadContent).toHaveBeenCalledWith(expect.any(Buffer), { type: "application/pdf", name: "Báo cáo.pdf" });
+    expect(sendMessage).toHaveBeenCalledWith("!r:x", {
+      msgtype: "m.file",
+      body: "Báo cáo.pdf",
+      filename: "Báo cáo.pdf",
+      url: "mxc://beeper.local/Báo cáo.pdf",
+      info: { mimetype: "application/pdf", size: 9 },
+    });
+  });
+});
+
+describe("bridgeInboundGif", () => {
+  it("posts an image/gif as m.image", async () => {
+    stubFetchByUrl({ "gif.zdn.vn": fakeResponse(200, { "content-type": "image/gif" }) });
+    const { intent, sendMessage } = fakeIntent();
+    await bridgeInboundGif(intent, "!r:x", { url: "https://gif.zdn.vn/g.gif", width: 200, height: 150 }, 1000);
+    expect(sendMessage.mock.calls[0]?.[1]).toMatchObject({ msgtype: "m.image", body: "zalo-gif.gif", info: { mimetype: "image/gif", w: 200, h: 150 } });
+  });
+
+  it("posts an MP4-served GIF as a looping muted m.video", async () => {
+    stubFetchByUrl({ "gif.zdn.vn": fakeResponse(200, { "content-type": "video/mp4" }) });
+    const { intent, sendMessage } = fakeIntent();
+    await bridgeInboundGif(intent, "!r:x", { url: "https://gif.zdn.vn/g.mp4" }, 1000);
+    expect(sendMessage.mock.calls[0]?.[1]).toMatchObject({
+      msgtype: "m.video",
+      info: { mimetype: "video/mp4", "fi.mau.gif": true, "fi.mau.loop": true, "fi.mau.autoplay": true },
+    });
+  });
+});
+
+describe("formatBytes", () => {
+  it("formats sizes for too-large notices", () => {
+    expect(formatBytes(512)).toBe("512 B");
+    expect(formatBytes(2048)).toBe("2 KB");
+    expect(formatBytes(12.3 * 1024 * 1024)).toBe("12.3 MB");
   });
 });

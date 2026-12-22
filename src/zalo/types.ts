@@ -7,6 +7,16 @@ export type ZaloContent =
   | { kind: "text"; text: string }
   | { kind: "photo"; url: string; thumbUrl?: string; width?: number; height?: number; caption?: string }
   | { kind: "sticker"; id: number; catId: number }
+  // Media kinds below are derived from zca-js send payloads (sendVideo/sendVoice
+  // msgInfo, uploadAttachment file params) — not yet confirmed against live
+  // fixtures, so every optional field may legitimately be missing.
+  | { kind: "video"; url: string; thumbUrl?: string; width?: number; height?: number; durationMs?: number; size?: number; caption?: string }
+  | { kind: "voice"; url: string; durationMs?: number; size?: number }
+  | { kind: "file"; url: string; name: string; size?: number }
+  | { kind: "gif"; url: string; thumbUrl?: string; width?: number; height?: number; caption?: string }
+  | { kind: "link"; url: string; title?: string; description?: string }
+  | { kind: "contact"; name?: string; uid?: string; phone?: string }
+  | { kind: "location"; latitude: number; longitude: number; title?: string; description?: string }
   | { kind: "unsupported"; msgType: string };
 
 export interface ZaloMessage {

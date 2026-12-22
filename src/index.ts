@@ -11,6 +11,7 @@ import { PortalManager } from "./bridge/portal-manager.ts";
 import { PresenceHandler } from "./bridge/presence-handler.ts";
 import { assertGhostNamespace, PuppetRegistry } from "./bridge/puppet-registry.ts";
 import { SyncManager } from "./bridge/sync-manager.ts";
+import { Transcoder } from "./bridge/transcode.ts";
 import { createBridge, startBridge } from "./matrix/appservice.ts";
 import { AVATAR_MAX_BYTES, createZaloStateMachine } from "./matrix/beeper-bridge-state.ts";
 import { fetchMediaCapped } from "./bridge/media-handler.ts";
@@ -46,6 +47,11 @@ const ctx: BotCommandContext = {
 };
 
 const echo = new EchoSuppressor();
+const transcoder = new Transcoder({
+  ffmpegPath: config.media.ffmpegPath,
+  ffprobePath: config.media.ffprobePath,
+  timeoutMs: config.media.transcodeTimeoutMs,
+});
 
 const bridge = await createBridge(
   config,
@@ -126,6 +132,7 @@ const inbound = new InboundHandler({
   resolveStickerUrl: (stickerId) => zalo.getStickerImageUrl(stickerId),
   getOwnZaloId: () => zalo.ownId,
   bridgedEventIds,
+  transcoder,
 });
 
 const outbound = new OutboundHandler({
@@ -139,6 +146,7 @@ const outbound = new OutboundHandler({
   matrixToken: asToken,
   bridgedEventIds,
   ghostPrefix: puppets.ghostPrefix,
+  transcoder,
 });
 const sync = new SyncManager({ zalo, portals, inbound });
 ctx.runSync = () => sync.run();

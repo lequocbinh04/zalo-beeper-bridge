@@ -29,3 +29,10 @@ network:
   name: Zalo
   networkId: zalo
   logoPath: assets/zalo-logo.png
+
+media:
+  # ffmpeg/ffprobe convert voice notes (Zalo AAC/M4A <-> Beeper OGG/Opus) and
+  # non-H.264 videos. Optional: without them media is sent unconverted.
+  ffmpegPath: ffmpeg
+  ffprobePath: ffprobe
+  transcodeTimeoutMs: 120000

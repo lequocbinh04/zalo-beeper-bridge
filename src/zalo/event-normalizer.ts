@@ -15,6 +15,177 @@ interface StickerContent {
   catId?: number;
 }
 
+/**
+ * Generic attachment content (zca-js TAttachmentContent). Every field is optional
+ * on the wire, and `params` is usually a JSON *string* (sometimes an object).
+ * Media URLs live in `href`, thumbnails in `thumb` — the same convention as chat.photo.
+ */
+interface AttachmentContent {
+  title?: unknown;
+  description?: unknown;
+  href?: unknown;
+  thumb?: unknown;
+  action?: unknown;
+  params?: unknown;
+  [key: string]: unknown;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function str(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+/** First positive finite number among the candidates (numeric strings accepted — Zalo sends fileSize as a string). */
+function posNum(...values: unknown[]): number | undefined {
+  for (const v of values) {
+    const n = typeof v === "string" && v.trim() ? Number(v) : v;
+    if (typeof n === "number" && Number.isFinite(n) && n > 0) return n;
+  }
+  return undefined;
+}
+
+/** First finite number (sign allowed — coordinates) among the candidates. */
+function finiteNum(...values: unknown[]): number | undefined {
+  for (const v of values) {
+    const n = typeof v === "string" && v.trim() ? Number(v) : v;
+    if (typeof n === "number" && Number.isFinite(n)) return n;
+  }
+  return undefined;
+}
+
+function parseParams(params: unknown): Record<string, unknown> {
+  if (isRecord(params)) return params;
+  if (typeof params !== "string" || !params) return {};
+  try {
+    const parsed: unknown = JSON.parse(params);
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * The media shapes below come from what zca-js SENDS (sendVideo/sendVoice msgInfo,
+ * uploadAttachment file params) — receivers are expected to get the same fields,
+ * but no live fixture confirms it yet. Log the raw payload so live testing can
+ * capture the real shape (media messages only, so the volume stays low).
+ */
+function logRawMedia(msgType: string, content: unknown): void {
+  let raw: string;
+  try {
+    raw = JSON.stringify(content);
+  } catch {
+    raw = String(content);
+  }
+  console.debug(`[zalo] raw ${msgType} content: ${raw.slice(0, 2000)}`);
+}
+
+/** lat/lng from the usual key spellings, at the top level or under a nested `location` object. */
+function coordsFrom(obj: Record<string, unknown>): { latitude: number; longitude: number } | null {
+  const nested = isRecord(obj.location) ? obj.location : {};
+  const latitude = finiteNum(obj.latitude, obj.lat, nested.latitude, nested.lat);
+  const longitude = finiteNum(obj.longitude, obj.lng, obj.lon, obj.long, nested.longitude, nested.lng, nested.lon, nested.long);
+  if (latitude === undefined || longitude === undefined) return null;
+  if (Math.abs(latitude) > 90 || Math.abs(longitude) > 180 || (latitude === 0 && longitude === 0)) return null;
+  return { latitude, longitude };
+}
+
+/** "…q=10.77,106.69…" / "…@10.77,106.69…" style map links. */
+function coordsFromUrl(url: string | undefined): { latitude: number; longitude: number } | null {
+  if (!url) return null;
+  const m = /(-?\d{1,2}\.\d+)\s*(?:,|%2C)\s*(-?\d{1,3}\.\d+)/i.exec(url);
+  if (!m) return null;
+  return coordsFrom({ latitude: m[1], longitude: m[2] });
+}
+
+function normalizeAttachment(msgType: string, c: AttachmentContent): ZaloContent | null {
+  const p = parseParams(c.params);
+  const href = str(c.href);
+  const title = str(c.title);
+  const description = str(c.description);
+
+  // sendVideo msgInfo: {videoUrl, thumbUrl, duration(ms), width, height, fileSize, title}
+  if (msgType.startsWith("chat.video")) {
+    logRawMedia(msgType, c);
+    const url = href ?? str(p.videoUrl) ?? str(p.fileUrl);
+    if (url) {
+      return {
+        kind: "video",
+        url,
+        thumbUrl: str(c.thumb) ?? str(p.thumbUrl) ?? str(p.thumb),
+        width: posNum(p.video_width, p.width),
+        height: posNum(p.video_height, p.height),
+        durationMs: posNum(p.duration),
+        size: posNum(p.fileSize, p.totalSize, p.size),
+        caption: title,
+      };
+    }
+  }
+
+  // sendVoice msgInfo: {voiceUrl, m4aUrl, fileSize} — no duration on the send side
+  if (msgType === "chat.voice") {
+    logRawMedia(msgType, c);
+    const url = href ?? str(p.m4aUrl) ?? str(p.voiceUrl);
+    if (url) return { kind: "voice", url, durationMs: posNum(p.duration), size: posNum(p.fileSize, p.totalSize, p.size) };
+  }
+
+  // share.file params mirror zca-js GroupTopicFileMessageParams.extra:
+  // {fileSize, checksum, checksumSha, fileExt, fdata, fType}; title is the file name
+  if (msgType === "share.file") {
+    logRawMedia(msgType, c);
+    if (href) {
+      const ext = str(p.fileExt)?.replace(/^\./, "");
+      const name = title ?? str(p.fileName) ?? (ext ? `zalo-file.${ext}` : "zalo-file");
+      return { kind: "file", url: href, name, size: posNum(p.fileSize, p.totalSize, p.size) };
+    }
+  }
+
+  // sendMessage gif params: {fileName, totalSize, width, height, msg, thumb}
+  if (msgType === "chat.gif") {
+    logRawMedia(msgType, c);
+    const url = href ?? str(p.url) ?? str(p.gifUrl);
+    if (url) {
+      return {
+        kind: "gif",
+        url,
+        thumbUrl: str(c.thumb) ?? str(p.thumb),
+        width: posNum(p.width),
+        height: posNum(p.height),
+        caption: title ?? str(p.msg),
+      };
+    }
+  }
+
+  // chat.location.new: no zca-js sender exists to derive the shape from, so look for
+  // coordinates wherever they plausibly live; unidentifiable payloads degrade to a link.
+  if (msgType.includes("location")) {
+    logRawMedia(msgType, c);
+    const coords = coordsFrom(p) ?? coordsFrom(c) ?? coordsFromUrl(href);
+    if (coords) return { kind: "location", ...coords, title, description };
+  }
+
+  // Contact cards (sendCard msgInfo: {contactUid, qrCodeUrl, phone}) arrive as
+  // chat.recommended; links share that msgType, so only claim it when the payload
+  // actually names a contact.
+  if (msgType === "chat.recommended") {
+    const action = str(c.action) ?? "";
+    const rawUid = p.contactUid ?? p.contactUID; // uids may arrive as numbers
+    const uid = typeof rawUid === "number" ? String(rawUid) : str(rawUid);
+    if (uid || /user|contact/i.test(action)) {
+      logRawMedia(msgType, c);
+      return { kind: "contact", name: title, uid, phone: str(p.phone) ?? str(p.phoneNumber) };
+    }
+  }
+
+  // Link/card types (chat.recommended, chat.link, chat.ecard, ...) carry an href +
+  // title/description — render as a readable link instead of an "unsupported" notice.
+  if (href) return { kind: "link", url: href, title: title ?? description };
+  return null;
+}
+
 function normalizeContent(msgType: string, content: unknown): ZaloContent {
   if (msgType === "webchat" && typeof content === "string") {
     return { kind: "text", text: content };
@@ -40,15 +211,9 @@ function normalizeContent(msgType: string, content: unknown): ZaloContent {
       return { kind: "sticker", id: sticker.id, catId: sticker.catId };
     }
   }
-  // Link/card types (chat.recommended, chat.link, chat.ecard, ...) carry an href +
-  // title/description — render as a readable text line instead of an "unsupported" notice.
-  if (typeof content === "object" && content !== null) {
-    const card = content as { href?: string; title?: string; description?: string };
-    if (card.href) {
-      const label = card.title || card.description || "";
-      const text = label && !label.includes(card.href) ? `${label}\n${card.href}` : card.href;
-      return { kind: "text", text };
-    }
+  if (isRecord(content)) {
+    const normalized = normalizeAttachment(msgType, content as AttachmentContent);
+    if (normalized) return normalized;
   }
   return { kind: "unsupported", msgType };
 }
