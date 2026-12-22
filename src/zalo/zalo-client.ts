@@ -513,8 +513,10 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
     const extended = api as unknown as Record<string, unknown>;
     if (typeof extended[PERSONALIZED_STICKERS_API] !== "function") {
       // `custom` defines a non-configurable property: register only once per api object
+      // The service map lives on the API object (zca-js API.zpwServiceMap), not the context
+      const serviceMap = (api as unknown as { zpwServiceMap?: { sticker?: string[] } }).zpwServiceMap;
       api.custom<unknown>(PERSONALIZED_STICKERS_API, async ({ ctx, utils }) => {
-        const base = ctx.zpwServiceMap?.sticker?.[0];
+        const base = serviceMap?.sticker?.[0];
         if (!base) throw new Error("Zalo sticker service unavailable");
         const serviceURL = utils.makeURL(`${base}/api/message/sticker/personalized/list`);
         const params = utils.encodeAES(JSON.stringify({ imei: ctx.imei }));

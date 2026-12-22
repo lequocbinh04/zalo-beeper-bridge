@@ -94,8 +94,10 @@ describe("ZaloClient sticker catalog calls", () => {
       }),
       resolve: vi.fn(async () => ({ sticker_cates: [61900, 0, "12815"] })),
     };
-    const ctx = { imei: "imei-1", zpwServiceMap: { sticker: ["https://sticker.zalo.me"] } };
+    // As in zca-js: the service map is on the API object, the context has none
+    const ctx = { imei: "imei-1" };
     const api: Record<string, unknown> = {
+      zpwServiceMap: { sticker: ["https://sticker.zalo.me"] },
       custom: vi.fn((name: string, callback: (props: unknown) => unknown) => {
         // zca-js defines a non-configurable property: a second registration would throw
         Object.defineProperty(api, name, { value: (props: unknown) => callback({ ctx, utils, props }), configurable: false });
