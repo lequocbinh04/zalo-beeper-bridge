@@ -334,7 +334,10 @@ process.on("uncaughtException", (err) => {
   process.exit(1);
 });
 
-const SHUTDOWN_GRACE_MS = 5_000;
+// Outbound handling acks Matrix transactions once queued (per-portal queue), so queued
+// Beeper→Zalo sends must get time to finish here or a restart loses them. Kept below
+// the systemd unit's TimeoutStopSec=20 so we exit before SIGKILL.
+const SHUTDOWN_GRACE_MS = 15_000;
 let shuttingDown = false;
 
 function handleShutdownSignal(signal: string): void {

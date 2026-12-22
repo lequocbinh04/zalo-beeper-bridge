@@ -48,6 +48,8 @@ describe("OutboundHandler.handleRedaction recall state", () => {
   it("marks the message recalled after a successful Zalo recall", async () => {
     const { handler, zalo } = handlerWith(async () => {});
     await handler.handle(redaction);
+    // handle() only enqueues on the per-portal outbound queue; wait for the recall to finish
+    await handler.whenIdle();
     expect(zalo.recall).toHaveBeenCalledWith("t1", "user", "m1", "c1");
     expect(store.getRecallTarget("m1")?.recalled).toBe(true);
   });
@@ -57,6 +59,8 @@ describe("OutboundHandler.handleRedaction recall state", () => {
       throw new Error("zalo down");
     });
     await handler.handle(redaction);
+    // handle() only enqueues on the per-portal outbound queue; wait for the recall to finish
+    await handler.whenIdle();
     expect(store.getRecallTarget("m1")?.recalled).toBe(false);
   });
 });
