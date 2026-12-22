@@ -21,7 +21,7 @@
     "image-size": "2.0.2",
     "js-yaml": "5.2.1",
     "matrix-appservice-bridge": "11.2.0",
-    "zca-js": "^2.4.0",
+    "zca-js": "file:vendor/zca-js-2.4.0-fix407-2d46d9e.tgz",
     "zod": "4.4.3"
   },
   "private": true,
