@@ -26,6 +26,14 @@ const configSchema = z.object({
     dbPath: z.string().min(1).default("bridge.db"),
     mediaMaxBytes: z.number().int().positive().default(10 * 1024 * 1024),
   }).default({ dbPath: "bridge.db", mediaMaxBytes: 10 * 1024 * 1024 }),
+  // ffmpeg/ffprobe for voice-note and video conversion (Zalo AAC/M4A ↔ Beeper
+  // OGG/Opus, non-H.264 video → MP4). Missing binaries degrade to sending the
+  // original file, so these are optional.
+  media: z.object({
+    ffmpegPath: z.string().min(1).default("ffmpeg"),
+    ffprobePath: z.string().min(1).default("ffprobe"),
+    transcodeTimeoutMs: z.number().int().positive().default(120_000),
+  }).default({ ffmpegPath: "ffmpeg", ffprobePath: "ffprobe", transcodeTimeoutMs: 120_000 }),
   // How the bridge presents itself as a network in Beeper (bot name + logo + chat network chip)
   network: z.object({
     name: z.string().min(1).default("Zalo"),

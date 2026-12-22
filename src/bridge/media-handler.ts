@@ -1,7 +1,10 @@
-// Inbound media pipeline: Zalo CDN URL → download → Matrix content repo → m.image.
+// Inbound media pipeline: Zalo CDN URL → download → Matrix content repo → Matrix
+// media event (m.image / m.video / m.audio voice note / m.file / m.sticker).
 // Phase 1 verified the CDN is public (no session headers), but URLs may expire —
 // always download immediately on event receipt.
+import { imageSize } from "image-size";
 import type { Intent } from "matrix-appservice-bridge";
+import { extForMime, Transcoder } from "./transcode.ts";
 
 export interface InboundPhoto {
   url: string;
@@ -29,6 +32,18 @@ export interface FetchedMedia {
   mimetype: string;
 }
 
+/** Media larger than the bridge's mediaMaxBytes — callers post a link instead. */
+export class MediaTooLargeError extends Error {
+  /** declared size when known up front (bytes) */
+  readonly size: number | undefined;
+
+  constructor(maxBytes: number, size?: number) {
+    super(`media exceeds size cap (>${maxBytes} bytes)`);
+    this.name = "MediaTooLargeError";
+    this.size = size;
+  }
+}
+
 function isAllowedMediaHost(hostname: string): boolean {
   return ALLOWED_HOST_SUFFIXES.some((s) => hostname.endsWith(s));
 }
@@ -52,7 +67,7 @@ async function collectCapped(body: AsyncIterable<Uint8Array>, maxBytes: number):
   let total = 0;
   for await (const chunk of body) {
     total += chunk.byteLength;
-    if (total > maxBytes) throw new Error(`media exceeds size cap (>${maxBytes} bytes)`);
+    if (total > maxBytes) throw new MediaTooLargeError(maxBytes);
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
@@ -189,4 +204,252 @@ export async function bridgeInboundPhoto(
   Object.assign(content, extra);
   const { event_id } = await intent.sendMessage(roomId, content);
   return { eventId: event_id };
+}
+
+// ---------------------------------------------------------------------------
+// Video, voice notes, files and GIFs (Zalo → Beeper)
+// ---------------------------------------------------------------------------
+
+export interface InboundVideo {
+  url: string;
+  thumbUrl?: string;
+  width?: number;
+  height?: number;
+  durationMs?: number;
+  size?: number;
+  caption?: string;
+}
+
+export interface InboundVoice {
+  url: string;
+  durationMs?: number;
+  size?: number;
+}
+
+export interface InboundFile {
+  url: string;
+  name: string;
+  size?: number;
+}
+
+export interface InboundGif {
+  url: string;
+  width?: number;
+  height?: number;
+  caption?: string;
+}
+
+// Thumbnails are small; never let one eat the whole media budget
+const THUMBNAIL_MAX_BYTES = 2 * 1024 * 1024;
+
+const EXT_MIME: Record<string, string> = {
+  pdf: "application/pdf", zip: "application/zip", rar: "application/vnd.rar", "7z": "application/x-7z-compressed",
+  txt: "text/plain", csv: "text/csv", json: "application/json",
+  doc: "application/msword", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel", xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint", pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", heic: "image/heic",
+  mp4: "video/mp4", mov: "video/quicktime", mp3: "audio/mpeg", m4a: "audio/mp4", aac: "audio/aac", ogg: "audio/ogg", wav: "audio/wav",
+};
+
+let sharedTranscoder: Transcoder | null = null;
+/** Callers normally inject the configured Transcoder; fall back to PATH binaries. */
+function transcoderOrDefault(transcoder: Transcoder | undefined): Transcoder {
+  if (transcoder) return transcoder;
+  sharedTranscoder ??= new Transcoder();
+  return sharedTranscoder;
+}
+
+/** CDN downloads often come back as application/octet-stream — trust the file extension then. */
+function mimeForFile(name: string, served: string): string {
+  if (served && served !== "application/octet-stream") return served;
+  const ext = /\.([a-z0-9]{1,5})$/i.exec(name)?.[1]?.toLowerCase();
+  return (ext && EXT_MIME[ext]) || served || "application/octet-stream";
+}
+
+/** Download with the size cap enforced up front when Zalo declared the size. */
+async function fetchInbound(url: string, maxBytes: number, declaredSize?: number): Promise<FetchedMedia> {
+  if (declaredSize !== undefined && declaredSize > maxBytes) throw new MediaTooLargeError(maxBytes, declaredSize);
+  return fetchMediaCapped(url, maxBytes);
+}
+
+/** Best-effort: download a thumbnail from the Zalo CDN (or extract a frame) and upload it. */
+async function uploadVideoThumbnail(
+  intent: Intent,
+  video: Buffer,
+  videoExt: string,
+  thumbUrl: string | undefined,
+  transcoder: Transcoder,
+): Promise<{ thumbnail_url: string; thumbnail_info: Record<string, unknown> } | null> {
+  let thumb: FetchedMedia | null = null;
+  if (thumbUrl) {
+    try {
+      thumb = await fetchMediaCapped(thumbUrl, THUMBNAIL_MAX_BYTES);
+    } catch (err) {
+      console.warn("[media] video thumbnail download failed:", (err as Error).message);
+    }
+  }
+  if (!thumb) {
+    const frame = await transcoder.extractThumbnail(video, videoExt);
+    if (frame) thumb = { buffer: frame, mimetype: "image/jpeg" };
+  }
+  if (!thumb) return null;
+  const info: Record<string, unknown> = { mimetype: thumb.mimetype, size: thumb.buffer.byteLength };
+  try {
+    const dim = imageSize(thumb.buffer);
+    if (dim.width) info.w = dim.width;
+    if (dim.height) info.h = dim.height;
+  } catch {
+    // dimensions optional
+  }
+  const thumbnail_url = await intent.uploadContent(thumb.buffer, { type: thumb.mimetype, name: `zalo-video-thumb.${extForMime(thumb.mimetype, "jpg")}` });
+  return { thumbnail_url, thumbnail_info: info };
+}
+
+/** Zalo video → m.video with duration/dimensions (payload, else ffprobe) and a thumbnail. */
+export async function bridgeInboundVideo(
+  intent: Intent,
+  roomId: string,
+  video: InboundVideo,
+  maxBytes: number,
+  transcoder?: Transcoder,
+  extra?: Record<string, unknown>,
+): Promise<MediaResult> {
+  const tc = transcoderOrDefault(transcoder);
+  const fetched = await fetchInbound(video.url, maxBytes, video.size);
+  const mimetype = fetched.mimetype.startsWith("video/") ? fetched.mimetype : "video/mp4";
+  const ext = extForMime(mimetype, "mp4");
+  let { width, height, durationMs } = video;
+  if (!width || !height || !durationMs) {
+    const probe = await tc.probe(fetched.buffer, ext);
+    width ||= probe?.width;
+    height ||= probe?.height;
+    durationMs ||= probe?.durationMs;
+  }
+  const thumbnail = await uploadVideoThumbnail(intent, fetched.buffer, ext, video.thumbUrl, tc).catch((err: Error) => {
+    console.warn("[media] video thumbnail failed:", err.message);
+    return null;
+  });
+  const filename = `zalo-video.${ext}`;
+  const url = await intent.uploadContent(fetched.buffer, { type: mimetype, name: filename });
+  const content: Record<string, unknown> = {
+    msgtype: "m.video",
+    body: video.caption || filename,
+    url,
+    info: {
+      mimetype,
+      size: fetched.buffer.byteLength,
+      ...(durationMs ? { duration: Math.round(durationMs) } : {}),
+      ...(width ? { w: width } : {}),
+      ...(height ? { h: height } : {}),
+      ...(thumbnail ?? {}),
+    },
+  };
+  if (video.caption) content.filename = filename; // MSC2530: body is the caption
+  Object.assign(content, extra);
+  const { event_id } = await intent.sendMessage(roomId, content);
+  return { eventId: event_id };
+}
+
+/**
+ * Zalo voice note (AAC/M4A) → native Beeper voice message: OGG/Opus (what the
+ * voice-note player expects) flagged with MSC3245. If ffmpeg is unavailable or
+ * fails, the original file is sent with the same flags so it still plays as audio.
+ */
+export async function bridgeInboundVoice(
+  intent: Intent,
+  roomId: string,
+  voice: InboundVoice,
+  maxBytes: number,
+  transcoder?: Transcoder,
+  extra?: Record<string, unknown>,
+): Promise<MediaResult> {
+  const tc = transcoderOrDefault(transcoder);
+  const fetched = await fetchInbound(voice.url, maxBytes, voice.size);
+  // Zalo voice is AAC; the CDN may not say so
+  const srcMime = fetched.mimetype.startsWith("audio/") ? fetched.mimetype : "audio/mp4";
+  const srcExt = extForMime(srcMime, "m4a");
+  let durationMs = voice.durationMs;
+  if (!durationMs) durationMs = (await tc.probe(fetched.buffer, srcExt))?.durationMs;
+  const ogg = await tc.toOggOpus(fetched.buffer, srcExt);
+  const audio = ogg ?? fetched.buffer;
+  const mimetype = ogg ? "audio/ogg" : srcMime;
+  const filename = `zalo-voice.${ogg ? "ogg" : srcExt}`;
+  const url = await intent.uploadContent(audio, { type: mimetype, name: filename });
+  const duration = durationMs ? Math.round(durationMs) : undefined;
+  const content: Record<string, unknown> = {
+    msgtype: "m.audio",
+    body: "Voice message",
+    filename,
+    url,
+    info: { mimetype, size: audio.byteLength, ...(duration ? { duration } : {}) },
+    "org.matrix.msc1767.audio": duration ? { duration } : {},
+    "org.matrix.msc3245.voice": {},
+    ...extra,
+  };
+  const { event_id } = await intent.sendMessage(roomId, content);
+  return { eventId: event_id };
+}
+
+/** Zalo shared file → m.file with the original file name. */
+export async function bridgeInboundFile(
+  intent: Intent,
+  roomId: string,
+  file: InboundFile,
+  maxBytes: number,
+  extra?: Record<string, unknown>,
+): Promise<MediaResult> {
+  const fetched = await fetchInbound(file.url, maxBytes, file.size);
+  const mimetype = mimeForFile(file.name, fetched.mimetype);
+  const url = await intent.uploadContent(fetched.buffer, { type: mimetype, name: file.name });
+  const { event_id } = await intent.sendMessage(roomId, {
+    msgtype: "m.file",
+    body: file.name,
+    filename: file.name,
+    url,
+    info: { mimetype, size: fetched.buffer.byteLength },
+    ...extra,
+  });
+  return { eventId: event_id };
+}
+
+/**
+ * Zalo GIF → m.image (image/gif). Some GIF sources are served as MP4; those go out
+ * as a looping, muted m.video with the fi.mau.* hints Beeper uses to render GIFs.
+ */
+export async function bridgeInboundGif(
+  intent: Intent,
+  roomId: string,
+  gif: InboundGif,
+  maxBytes: number,
+  extra?: Record<string, unknown>,
+): Promise<MediaResult> {
+  const fetched = await fetchInbound(gif.url, maxBytes);
+  const isVideo = fetched.mimetype.startsWith("video/");
+  const mimetype = isVideo || fetched.mimetype.startsWith("image/") ? fetched.mimetype : "image/gif";
+  const filename = `zalo-gif.${extForMime(mimetype, "gif")}`;
+  const url = await intent.uploadContent(fetched.buffer, { type: mimetype, name: filename });
+  const content: Record<string, unknown> = {
+    msgtype: isVideo ? "m.video" : "m.image",
+    body: gif.caption || filename,
+    url,
+    info: {
+      mimetype,
+      size: fetched.buffer.byteLength,
+      ...(gif.width ? { w: gif.width } : {}),
+      ...(gif.height ? { h: gif.height } : {}),
+      ...(isVideo ? { "fi.mau.gif": true, "fi.mau.loop": true, "fi.mau.autoplay": true, "fi.mau.hide_controls": true, "fi.mau.no_audio": true } : {}),
+    },
+  };
+  if (gif.caption) content.filename = filename;
+  Object.assign(content, extra);
+  const { event_id } = await intent.sendMessage(roomId, content);
+  return { eventId: event_id };
+}
+
+/** "12.3 MB" — for too-large notices. */
+export function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
 }

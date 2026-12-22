@@ -1,14 +1,16 @@
 // Outbound pipeline: owner's Matrix events in a portal room → Zalo thread.
-// Handles text (+reply quote, +edit), images, reactions, and recalls.
+// Handles text (+reply quote, +edit), images, voice notes, videos, files,
+// reactions, and recalls.
 // Guards against two echo loops:
 //   1. bridge-posted events (own phone messages double-puppeted as owner) — skipped via event_id
 //   2. selfListen re-delivery of what we just sent — registered with EchoSuppressor
 import { imageSize } from "image-size";
 import type { Bridge, WeakEvent } from "matrix-appservice-bridge";
-import type { EchoSuppressor } from "./echo-suppressor.ts";
+import type { EchoMediaKind, EchoSuppressor } from "./echo-suppressor.ts";
 import { downloadMatrixMedia } from "./media-handler.ts";
 import { mentionsFromUserIds, parseOutboundMentions } from "./mentions.ts";
 import type { MappingStore, PortalRow } from "./mapping-store.ts";
+import { extForMime, isZaloPlayableMp4, Transcoder } from "./transcode.ts";
 import type { ZaloClient } from "../zalo/zalo-client.ts";
 
 /** Removes the Matrix rich-reply fallback ("> <@user> quoted text" lines + blank line). */
@@ -27,9 +29,41 @@ export const SELF_BRIDGE_MARKER = "com.zalo-bridge.self";
 
 const MIME_EXT: Record<string, string> = {
   "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp",
-  "video/mp4": "mp4", "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/aac": "aac",
-  "application/pdf": "pdf",
+  "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm",
+  "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/aac": "aac", "audio/wav": "wav",
+  "application/pdf": "pdf", "application/zip": "zip", "text/plain": "txt", "text/csv": "csv", "application/json": "json",
+  "application/msword": "doc", "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  "application/vnd.ms-excel": "xls", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "application/vnd.ms-powerpoint": "ppt", "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
 };
+
+// zca-js sendMessage routing, by extension: these upload as photos (gif via its
+// own gif path) and echo back as chat.photo/chat.gif; everything else is a file.
+const ZALO_IMAGE_EXTS = new Set(["jpg", "jpeg", "png", "webp", "gif"]);
+// zca-js only attaches a caption to a single jpg/jpeg/png/webp (case-sensitive
+// check, "canBeDesc"); for anything else it posts the caption as a separate text
+// message first — which then echoes back as text.
+const ZALO_DESC_EXTS = new Set(["jpg", "jpeg", "png", "webp"]);
+const THUMBNAIL_MAX_BYTES = 2 * 1024 * 1024;
+const THUMBNAIL_EXT: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
+
+/** Matrix media content fields the outbound media path reads. */
+interface MatrixMediaContent {
+  body?: string;
+  filename?: string;
+  info?: {
+    mimetype?: string;
+    duration?: number;
+    w?: number;
+    h?: number;
+    thumbnail_url?: string;
+    thumbnail_info?: { mimetype?: string };
+  };
+  "org.matrix.msc3245.voice"?: unknown;
+}
+
+/** Arms echo markers at real send time; `captionEchoesAsText` = caption arrives as its own text echo. */
+type EchoArmer = (kind: EchoMediaKind, captionEchoesAsText: boolean) => () => void;
 
 /** Build a `name.ext` filename — zca-js routes attachments by extension. */
 export function buildFilename(msgtype: string, nameHint: string | undefined, mimetype: string): `${string}.${string}` {
@@ -53,13 +87,17 @@ export interface OutboundHandlerDeps {
   bridgedEventIds: Set<string>;
   /** Ghost MXID prefix derived from the registration (see deriveGhostPrefix). */
   ghostPrefix: string;
+  /** ffmpeg wrapper for voice/video conversion (defaults to PATH binaries). */
+  transcoder?: Transcoder;
 }
 
 export class OutboundHandler {
   private readonly deps: OutboundHandlerDeps;
+  private readonly transcoder: Transcoder;
 
   constructor(deps: OutboundHandlerDeps) {
     this.deps = deps;
+    this.transcoder = deps.transcoder ?? new Transcoder();
   }
 
   /** Returns true when the event belonged to a portal room (handled or intentionally ignored). */
@@ -108,7 +146,7 @@ export class OutboundHandler {
     if (content.msgtype === "m.image" || content.msgtype === "m.video" || content.msgtype === "m.file" || content.msgtype === "m.audio") {
       const mxc = content.url ?? (content as { file?: { url?: string } }).file?.url;
       if (mxc) {
-        await this.handleMedia(event, portal, content.msgtype, mxc, content);
+        await this.handleMedia(event, portal, content.msgtype, mxc, content as MatrixMediaContent);
         return true;
       }
     }
@@ -194,15 +232,28 @@ export class OutboundHandler {
     return true;
   }
 
-  private async handleMedia(event: WeakEvent, portal: PortalRow, msgtype: string, mxcUrl: string, content: { body?: string; filename?: string; info?: { mimetype?: string } }): Promise<void> {
+  private async handleMedia(event: WeakEvent, portal: PortalRow, msgtype: string, mxcUrl: string, content: MatrixMediaContent): Promise<void> {
     if (event.sender !== this.deps.ownerUserId) return;
     if (event.event_id && this.deps.store.hasEventId(event.event_id)) return;
-    // MSC2530 caption: when body differs from the filename, body is the caption.
-    // Attach it to the media message so Zalo shows one captioned message, not two.
-    const caption = content.body && content.body !== content.filename ? content.body : "";
-    // Whether the echo markers actually got armed (only happens at real send time,
-    // after the rate-limit wait) — a failed send must disarm exactly what was armed.
-    let markersArmed = false;
+    // MSC2530 caption: only when `filename` is present and body differs from it.
+    // Without `filename`, body IS the file name — sending it as a caption would post
+    // a stray "report.pdf" text before every file from older clients.
+    const caption = content.filename && content.body && content.body !== content.filename ? content.body : "";
+    // Echo markers arm at REAL send time — the zalo client invokes onBeforeSend
+    // after its rate-limit wait, immediately before the send. Arming before the
+    // wait (the queue can hold a send for many seconds) would let the suppression
+    // window expire before the selfListen echo arrives, and the account's own send
+    // would come back as a duplicate. Tracked so a failed send disarms exactly what
+    // was armed, and a successful one narrows its marker to the real msgIds.
+    const armedMedia: Array<{ kind: EchoMediaKind; token: number }> = [];
+    let captionArmed = false;
+    const armer: EchoArmer = (kind, captionEchoesAsText) => () => {
+      armedMedia.push({ kind, token: this.deps.echo.expectMedia(portal.thread_id, kind) });
+      if (caption && captionEchoesAsText) {
+        this.deps.echo.expect(portal.thread_id, caption);
+        captionArmed = true;
+      }
+    };
     try {
       // Authenticated-media download via fetch (bot-sdk's downloadContent 400s on Beeper's R2 redirect)
       const { buffer: data, mimetype: dlType } = await downloadMatrixMedia(
@@ -212,17 +263,9 @@ export class OutboundHandler {
         this.deps.mediaMaxBytes,
       );
       const mimetype = content.info?.mimetype ?? dlType;
-      const filename = buildFilename(msgtype, content.filename, mimetype);
-      // Echo markers arm at REAL send time — the zalo client invokes onBeforeSend
-      // after its rate-limit wait, immediately before sendImage/sendFile. Arming
-      // before the wait (the queue can hold a send for many seconds) would let the
-      // 15s suppression TTL expire before the selfListen echo arrives, and the
-      // account's own send would come back as a duplicate.
-      const armEchoMarkers = (): void => {
-        markersArmed = true;
-        this.deps.echo.expectImage(portal.thread_id);
-        if (caption) this.deps.echo.expect(portal.thread_id, caption); // caption echoes as a text selfListen event
-      };
+      // m.image keeps the strict filename (a body like "IMG.HEIC" must not reroute a photo as a file)
+      const nameHint = msgtype === "m.image" ? content.filename : (content.filename ?? (caption ? undefined : content.body));
+      const filename = buildFilename(msgtype, nameHint, mimetype);
       let msgIds: string[];
       if (msgtype === "m.image") {
         let width = 0;
@@ -234,23 +277,146 @@ export class OutboundHandler {
         } catch {
           // dimensions optional
         }
-        msgIds = await this.deps.zalo.sendImage(portal.thread_id, portal.thread_type, data, filename, width, height, caption, armEchoMarkers);
+        msgIds = await this.deps.zalo.sendImage(portal.thread_id, portal.thread_type, data, filename, width, height, caption, armer("image", true));
+      } else if (msgtype === "m.audio" && content["org.matrix.msc3245.voice"] !== undefined) {
+        msgIds = await this.sendVoiceNote(portal, data, mimetype, filename, armer);
+      } else if (msgtype === "m.video") {
+        msgIds = await this.sendNativeVideo(portal, data, mimetype, filename, caption, content, armer);
       } else {
-        // video (.mp4) / file / audio — zca-js routes by extension
-        msgIds = await this.deps.zalo.sendFile(portal.thread_id, portal.thread_type, data, filename, caption, armEchoMarkers);
+        // m.file and non-voice m.audio
+        msgIds = await this.sendAsFile(portal, data, filename, caption, armer);
       }
       // Record msgIds for echo dedup; first carries the Matrix event_id so redacting recalls it on Zalo
       msgIds.forEach((msgId, i) => this.deps.store.recordMessage(msgId, portal.room_id, i === 0 ? (event.event_id ?? null) : null, "outbound"));
       if (msgIds.length === 0 && event.event_id) this.deps.store.markOutboundHandled(event.event_id, portal.room_id);
+      for (const m of armedMedia) this.deps.echo.settleMedia(portal.thread_id, m.kind, m.token, msgIds);
     } catch (err) {
       // If the send failed after the markers armed, disarm them so a real
-      // phone-typed message isn't swallowed by the suppressor
-      if (markersArmed) {
-        this.deps.echo.cancelImage(portal.thread_id);
-        if (caption) this.deps.echo.cancel(portal.thread_id, caption);
-      }
+      // phone-sent message isn't swallowed by the suppressor
+      for (const m of armedMedia) this.deps.echo.cancelMedia(portal.thread_id, m.kind, m.token);
+      if (captionArmed) this.deps.echo.cancel(portal.thread_id, caption);
       await this.notice(event.room_id!, `⚠ Failed to send ${msgtype.replace("m.", "")} to Zalo: ${(err as Error).message}`);
     }
+  }
+
+  /** Plain file attachment via zca-js sendMessage (also the fallback for voice/video). */
+  private sendAsFile(portal: PortalRow, data: Buffer, filename: `${string}.${string}`, caption: string, armer: EchoArmer): Promise<string[]> {
+    const ext = filename.slice(filename.lastIndexOf(".") + 1);
+    const kind: EchoMediaKind = ZALO_IMAGE_EXTS.has(ext.toLowerCase()) ? "image" : "file";
+    return this.deps.zalo.sendFile(portal.thread_id, portal.thread_type, data, filename, caption, armer(kind, !ZALO_DESC_EXTS.has(ext)));
+  }
+
+  /**
+   * Beeper voice message (usually OGG/Opus) → native Zalo voice note, which must be
+   * AAC/M4A. Without a working ffmpeg, AAC input is sent as-is; anything else still
+   * reaches Zalo, as a plain audio file.
+   */
+  private async sendVoiceNote(
+    portal: PortalRow,
+    data: Buffer,
+    mimetype: string,
+    filename: `${string}.${string}`,
+    armer: EchoArmer,
+  ): Promise<string[]> {
+    const m4a = await this.transcoder.toM4aAac(data, extForMime(mimetype, "ogg"));
+    if (m4a) return this.deps.zalo.sendVoice(portal.thread_id, portal.thread_type, m4a, "voice.m4a", armer("voice", false));
+    const srcExt = extForMime(mimetype, "");
+    if (srcExt === "m4a" || srcExt === "aac") {
+      return this.deps.zalo.sendVoice(portal.thread_id, portal.thread_type, data, `voice.${srcExt}`, armer("voice", false));
+    }
+    console.warn(`[outbound] voice note (${mimetype}) could not be converted to AAC — sending as an audio file`);
+    return this.sendAsFile(portal, data, filename, "", armer);
+  }
+
+  /**
+   * Beeper video → native, inline-playable Zalo video (sendVideo). Zalo only plays
+   * H.264/AAC MP4, so anything else is transcoded first; the thumbnail is the Matrix
+   * one when usable, else a frame extracted with ffmpeg. When either step is
+   * impossible (no ffmpeg) the video still goes out as a downloadable file.
+   */
+  private async sendNativeVideo(
+    portal: PortalRow,
+    data: Buffer,
+    mimetype: string,
+    filename: `${string}.${string}`,
+    caption: string,
+    content: MatrixMediaContent,
+    armer: EchoArmer,
+  ): Promise<string[]> {
+    const inExt = extForMime(mimetype, "mp4");
+    const probe = await this.transcoder.probe(data, inExt);
+    // No ffprobe: trust the declared type (Beeper clients send phone MP4s as video/mp4)
+    const playable = probe ? isZaloPlayableMp4(probe) : mimetype === "video/mp4";
+    let video = data;
+    if (!playable) {
+      const mp4 = await this.transcoder.toH264Mp4(data, inExt);
+      if (!mp4) {
+        console.warn(`[outbound] video (${mimetype}) could not be converted to H.264 MP4 — sending as a file`);
+        return this.sendAsFile(portal, data, filename, caption, armer);
+      }
+      video = mp4;
+    }
+    const thumb = await this.videoThumbnail(content, video);
+    const base = filename.slice(0, filename.lastIndexOf(".")) || "video";
+    if (!thumb) {
+      console.warn("[outbound] no video thumbnail available (no Matrix thumbnail, ffmpeg unavailable) — sending as a file");
+      return this.sendAsFile(portal, video, `${base}.mp4`, caption, armer);
+    }
+    return this.deps.zalo.sendVideo(
+      portal.thread_id,
+      portal.thread_type,
+      {
+        video,
+        filename: `${base}.mp4`,
+        thumbnail: thumb.buffer,
+        thumbnailFilename: `thumb.${thumb.ext}`,
+        thumbnailWidth: thumb.width,
+        thumbnailHeight: thumb.height,
+        durationMs: content.info?.duration ?? probe?.durationMs ?? 0,
+        width: content.info?.w ?? probe?.width ?? 0,
+        height: content.info?.h ?? probe?.height ?? 0,
+        caption,
+      },
+      // the caption rides inside the video message (sendVideo title) — no text echo
+      armer("video", false),
+    );
+  }
+
+  /** Matrix thumbnail when it's a jpg/png/webp Zalo can take, else an ffmpeg frame; null if neither works. */
+  private async videoThumbnail(
+    content: MatrixMediaContent,
+    video: Buffer,
+  ): Promise<{ buffer: Buffer; ext: string; width: number; height: number } | null> {
+    let buffer: Buffer | null = null;
+    let ext = "jpg";
+    const thumbMxc = content.info?.thumbnail_url;
+    if (thumbMxc) {
+      try {
+        const dl = await downloadMatrixMedia(this.deps.homeserverUrl, this.deps.matrixToken, thumbMxc, THUMBNAIL_MAX_BYTES);
+        const thumbExt = THUMBNAIL_EXT[content.info?.thumbnail_info?.mimetype ?? dl.mimetype];
+        if (thumbExt) {
+          buffer = dl.buffer;
+          ext = thumbExt;
+        }
+      } catch (err) {
+        console.warn("[outbound] Matrix video thumbnail download failed:", (err as Error).message);
+      }
+    }
+    if (!buffer) {
+      buffer = await this.transcoder.extractThumbnail(video, "mp4");
+      ext = "jpg";
+    }
+    if (!buffer) return null;
+    let width = 0;
+    let height = 0;
+    try {
+      const dim = imageSize(buffer);
+      width = dim.width ?? 0;
+      height = dim.height ?? 0;
+    } catch {
+      // dimensions optional
+    }
+    return { buffer, ext, width, height };
   }
 
   private async handleReaction(event: WeakEvent, portal: PortalRow): Promise<boolean> {

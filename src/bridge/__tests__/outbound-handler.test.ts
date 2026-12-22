@@ -17,13 +17,29 @@ const ROOM = "!room:beeper.local";
 const PORTAL: PortalRow = { thread_id: "t1", thread_type: "user", room_id: ROOM, name: null };
 
 function mockEcho() {
+  let token = 0;
   return {
     expect: vi.fn(),
     expectImage: vi.fn(),
+    expectMedia: vi.fn(() => ++token),
+    settleMedia: vi.fn(),
     cancel: vi.fn(),
     cancelImage: vi.fn(),
+    cancelMedia: vi.fn(),
     consume: vi.fn(() => false),
     consumeImage: vi.fn(() => false),
+    consumeMedia: vi.fn(() => false),
+  };
+}
+
+/** Transcoder stand-in: everything "unavailable" (null) unless overridden per test. */
+function fakeTranscoder() {
+  return {
+    probe: vi.fn(async (): Promise<unknown> => null),
+    toM4aAac: vi.fn(async (): Promise<Buffer | null> => null),
+    toOggOpus: vi.fn(async (): Promise<Buffer | null> => null),
+    toH264Mp4: vi.fn(async (): Promise<Buffer | null> => null),
+    extractThumbnail: vi.fn(async (): Promise<Buffer | null> => null),
   };
 }
 
@@ -31,14 +47,17 @@ function makeDeps() {
   const echo = mockEcho();
   // Loose Mock typing: sendImage/sendFile get re-stubbed with the full
   // (threadId, …, caption, onBeforeSend) signature in several tests
-  const zalo: { ownId: string } & Record<"sendText" | "sendImage" | "sendFile" | "react" | "recall", ReturnType<typeof vi.fn>> = {
+  const zalo: { ownId: string } & Record<"sendText" | "sendImage" | "sendFile" | "sendVoice" | "sendVideo" | "react" | "recall", ReturnType<typeof vi.fn>> = {
     ownId: "selfuid",
     sendText: vi.fn(async () => ({ msgId: "m1" })),
     sendImage: vi.fn(async () => ["m1"]),
     sendFile: vi.fn(async () => ["m1"]),
+    sendVoice: vi.fn(async () => ["m1"]),
+    sendVideo: vi.fn(async () => ["m1"]),
     react: vi.fn(async () => {}),
     recall: vi.fn(async () => {}),
   };
+  const transcoder = fakeTranscoder();
   const store = {
     getPortalByRoom: vi.fn(() => PORTAL),
     hasEventId: vi.fn(() => false),
@@ -59,8 +78,9 @@ function makeDeps() {
     homeserverUrl: "https://hs",
     matrixToken: "tok",
     bridgedEventIds: new Set<string>(),
+    transcoder,
   } as unknown as OutboundHandlerDeps;
-  return { deps, echo, zalo, store };
+  return { deps, echo, zalo, store, transcoder };
 }
 
 function mediaEvent(body: string, filename = "photo.jpg"): WeakEvent {
@@ -107,14 +127,16 @@ describe("OutboundHandler media echo markers", () => {
     const done = handler.handle(mediaEvent("my caption"));
     await vi.waitFor(() => expect(zalo.sendImage).toHaveBeenCalledTimes(1));
     // Send queued (limiter pending) → markers must NOT be armed yet, else the
-    // 15s TTL expires before the echo arrives and the send dupes
-    expect(echo.expectImage).not.toHaveBeenCalled();
+    // suppression window expires before the echo arrives and the send dupes
+    expect(echo.expectMedia).not.toHaveBeenCalled();
     expect(echo.expect).not.toHaveBeenCalled();
 
     release();
     await done;
-    expect(echo.expectImage).toHaveBeenCalledWith("t1");
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "image");
     expect(echo.expect).toHaveBeenCalledWith("t1", "my caption");
+    // success narrows the blind marker to the msgIds the send returned
+    expect(echo.settleMedia).toHaveBeenCalledWith("t1", "image", 1, ["m1"]);
   });
 
   it("cancels image and caption markers when the send fails after arming", async () => {
@@ -126,8 +148,9 @@ describe("OutboundHandler media echo markers", () => {
     const handler = new OutboundHandler(deps);
 
     await handler.handle(mediaEvent("my caption"));
-    expect(echo.cancelImage).toHaveBeenCalledWith("t1");
+    expect(echo.cancelMedia).toHaveBeenCalledWith("t1", "image", 1);
     expect(echo.cancel).toHaveBeenCalledWith("t1", "my caption");
+    expect(echo.settleMedia).not.toHaveBeenCalled();
   });
 
   it("cancels only the image marker when the failed send had no caption", async () => {
@@ -139,7 +162,7 @@ describe("OutboundHandler media echo markers", () => {
     const handler = new OutboundHandler(deps);
 
     await handler.handle(mediaEvent("photo.jpg")); // body === filename → no caption
-    expect(echo.cancelImage).toHaveBeenCalledWith("t1");
+    expect(echo.cancelMedia).toHaveBeenCalledWith("t1", "image", 1);
     expect(echo.cancel).not.toHaveBeenCalled();
   });
 
@@ -149,8 +172,8 @@ describe("OutboundHandler media echo markers", () => {
     const handler = new OutboundHandler(deps);
 
     await handler.handle(mediaEvent("my caption"));
-    expect(echo.expectImage).not.toHaveBeenCalled();
-    expect(echo.cancelImage).not.toHaveBeenCalled();
+    expect(echo.expectMedia).not.toHaveBeenCalled();
+    expect(echo.cancelMedia).not.toHaveBeenCalled();
     expect(echo.cancel).not.toHaveBeenCalled();
   });
 
@@ -169,11 +192,11 @@ describe("OutboundHandler media echo markers", () => {
       room_id: ROOM,
       sender: OWNER,
       event_id: "$evt3",
-      content: { msgtype: "m.video", body: "clip.mp4", filename: "clip.mp4", url: "mxc://beeper.local/v", info: { mimetype: "video/mp4" } },
+      content: { msgtype: "m.file", body: "report.pdf", filename: "report.pdf", url: "mxc://beeper.local/v", info: { mimetype: "application/pdf" } },
     } as unknown as WeakEvent);
-    expect(echo.expectImage).toHaveBeenCalledWith("t1"); // armed at send time
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "file"); // armed at send time
     expect(echo.expect).not.toHaveBeenCalled(); // body === filename → no caption marker
-    expect(echo.cancelImage).toHaveBeenCalledWith("t1"); // then disarmed on failure
+    expect(echo.cancelMedia).toHaveBeenCalledWith("t1", "file", 1); // then disarmed on failure
   });
 
   it("still cancels the text marker when a text send fails", async () => {
@@ -189,5 +212,205 @@ describe("OutboundHandler media echo markers", () => {
       content: { msgtype: "m.text", body: "hello" },
     } as unknown as WeakEvent);
     expect(echo.cancel).toHaveBeenCalledWith("t1", "hello");
+  });
+});
+
+function ownerEvent(content: Record<string, unknown>, eventId = "$media"): WeakEvent {
+  return { type: "m.room.message", room_id: ROOM, sender: OWNER, event_id: eventId, content } as unknown as WeakEvent;
+}
+
+/** Makes a zalo send mock honour the onBeforeSend contract (last argument). */
+function armingSend(result: string[] = ["m-sent"]) {
+  return vi.fn(async (...args: unknown[]) => {
+    const onBeforeSend = args[args.length - 1];
+    if (typeof onBeforeSend === "function") (onBeforeSend as () => void)();
+    return result;
+  });
+}
+
+describe("OutboundHandler files", () => {
+  beforeEach(() => {
+    vi.mocked(downloadMatrixMedia).mockClear();
+  });
+
+  it("treats body as the file name (not a caption) when `filename` is absent (MSC2530)", async () => {
+    const { deps, echo, zalo } = makeDeps();
+    zalo.sendFile = armingSend();
+    await new OutboundHandler(deps).handle(
+      ownerEvent({ msgtype: "m.file", body: "report.pdf", url: "mxc://beeper.local/f", info: { mimetype: "application/pdf" } }),
+    );
+    expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "report.pdf", "", expect.any(Function));
+    expect(echo.expect).not.toHaveBeenCalled();
+  });
+
+  it("arms a text marker for a file caption — zca-js posts it as a separate message", async () => {
+    const { deps, echo, zalo } = makeDeps();
+    zalo.sendFile = armingSend(["m-cap", "m-file"]);
+    await new OutboundHandler(deps).handle(
+      ownerEvent({ msgtype: "m.file", body: "see attached", filename: "report.pdf", url: "mxc://beeper.local/f", info: { mimetype: "application/pdf" } }),
+    );
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "file");
+    expect(echo.expect).toHaveBeenCalledWith("t1", "see attached");
+    expect(echo.settleMedia).toHaveBeenCalledWith("t1", "file", 1, ["m-cap", "m-file"]);
+  });
+
+  it("arms an IMAGE marker when an m.file is a jpg (zca-js uploads it as a photo)", async () => {
+    const { deps, echo, zalo } = makeDeps();
+    zalo.sendFile = armingSend();
+    await new OutboundHandler(deps).handle(
+      ownerEvent({ msgtype: "m.file", body: "scan.jpg", url: "mxc://beeper.local/f", info: { mimetype: "image/jpeg" } }),
+    );
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "image");
+  });
+
+  it("sends non-voice m.audio as a file", async () => {
+    const { deps, echo, zalo } = makeDeps();
+    zalo.sendFile = armingSend();
+    await new OutboundHandler(deps).handle(
+      ownerEvent({ msgtype: "m.audio", body: "song.mp3", url: "mxc://beeper.local/a", info: { mimetype: "audio/mpeg" } }),
+    );
+    expect(zalo.sendVoice).not.toHaveBeenCalled();
+    expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "song.mp3", "", expect.any(Function));
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "file");
+  });
+});
+
+describe("OutboundHandler voice notes", () => {
+  const voiceContent = {
+    msgtype: "m.audio",
+    body: "Voice message",
+    url: "mxc://beeper.local/voice",
+    info: { mimetype: "audio/ogg", duration: 2300 },
+    "org.matrix.msc3245.voice": {},
+    "org.matrix.msc1767.audio": { duration: 2300 },
+  };
+
+  it("transcodes OGG/Opus to M4A and sends a native Zalo voice note", async () => {
+    const { deps, echo, zalo, store, transcoder } = makeDeps();
+    const m4a = Buffer.from("m4a-bytes");
+    transcoder.toM4aAac.mockResolvedValueOnce(m4a);
+    zalo.sendVoice = armingSend(["m-voice"]);
+
+    await new OutboundHandler(deps).handle(ownerEvent(voiceContent, "$voice"));
+
+    expect(transcoder.toM4aAac).toHaveBeenCalledWith(expect.any(Buffer), "ogg");
+    expect(zalo.sendVoice).toHaveBeenCalledWith("t1", "user", m4a, "voice.m4a", expect.any(Function));
+    expect(zalo.sendFile).not.toHaveBeenCalled();
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "voice");
+    expect(echo.expect).not.toHaveBeenCalled(); // "Voice message" body is not a caption
+    expect(echo.settleMedia).toHaveBeenCalledWith("t1", "voice", 1, ["m-voice"]);
+    expect(store.recordMessage).toHaveBeenCalledWith("m-voice", ROOM, "$voice", "outbound");
+  });
+
+  it("sends AAC input as-is when ffmpeg is unavailable", async () => {
+    const { deps, zalo } = makeDeps();
+    zalo.sendVoice = armingSend();
+    await new OutboundHandler(deps).handle(ownerEvent({ ...voiceContent, info: { mimetype: "audio/mp4" } }));
+    expect(zalo.sendVoice).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "voice.m4a", expect.any(Function));
+  });
+
+  it("falls back to an audio file when OGG can't be converted", async () => {
+    const { deps, echo, zalo } = makeDeps();
+    zalo.sendFile = armingSend();
+    await new OutboundHandler(deps).handle(ownerEvent(voiceContent));
+    expect(zalo.sendVoice).not.toHaveBeenCalled();
+    expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "Voice_message.ogg", "", expect.any(Function));
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "file");
+  });
+
+  it("cancels the voice marker when sendVoice fails after arming", async () => {
+    const { deps, echo, zalo, transcoder } = makeDeps();
+    transcoder.toM4aAac.mockResolvedValueOnce(Buffer.from("m4a"));
+    zalo.sendVoice = vi.fn(async (_t: string, _tt: string, _d: Buffer, _f: string, onBeforeSend?: () => void) => {
+      onBeforeSend?.();
+      throw new Error("forward failed");
+    });
+    await new OutboundHandler(deps).handle(ownerEvent(voiceContent));
+    expect(echo.cancelMedia).toHaveBeenCalledWith("t1", "voice", 1);
+    expect(echo.settleMedia).not.toHaveBeenCalled();
+  });
+});
+
+describe("OutboundHandler video", () => {
+  beforeEach(() => {
+    vi.mocked(downloadMatrixMedia).mockClear();
+  });
+
+  const h264 = { formatName: "mov,mp4,m4a,3gp,3g2,mj2", videoCodec: "h264", audioCodec: "aac", durationMs: 4000, width: 640, height: 360 };
+
+  it("sends an H.264 MP4 natively with the Matrix thumbnail and caption, without transcoding", async () => {
+    const { deps, echo, zalo, transcoder } = makeDeps();
+    transcoder.probe.mockResolvedValueOnce(h264);
+    zalo.sendVideo = armingSend(["m-video"]);
+
+    await new OutboundHandler(deps).handle(
+      ownerEvent({
+        msgtype: "m.video",
+        body: "look at this",
+        filename: "clip.mp4",
+        url: "mxc://beeper.local/v",
+        info: { mimetype: "video/mp4", duration: 4100, w: 1280, h: 720, thumbnail_url: "mxc://beeper.local/thumb", thumbnail_info: { mimetype: "image/jpeg" } },
+      }),
+    );
+
+    expect(transcoder.toH264Mp4).not.toHaveBeenCalled();
+    expect(transcoder.extractThumbnail).not.toHaveBeenCalled();
+    expect(vi.mocked(downloadMatrixMedia).mock.calls.map((c) => c[2])).toEqual(["mxc://beeper.local/v", "mxc://beeper.local/thumb"]);
+    expect(zalo.sendVideo).toHaveBeenCalledWith(
+      "t1",
+      "user",
+      expect.objectContaining({ filename: "clip.mp4", thumbnailFilename: "thumb.jpg", durationMs: 4100, width: 1280, height: 720, caption: "look at this" }),
+      expect.any(Function),
+    );
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "video");
+    expect(echo.expect).not.toHaveBeenCalled(); // caption rides inside the video message
+    expect(echo.settleMedia).toHaveBeenCalledWith("t1", "video", 1, ["m-video"]);
+  });
+
+  it("transcodes non-H.264 video and extracts a thumbnail frame when Matrix has none", async () => {
+    const { deps, zalo, transcoder } = makeDeps();
+    const mp4 = Buffer.from("h264-mp4");
+    const frame = Buffer.from("jpeg-frame");
+    transcoder.probe.mockResolvedValueOnce({ ...h264, formatName: "mov,mp4,m4a,3gp,3g2,mj2", videoCodec: "hevc" });
+    transcoder.toH264Mp4.mockResolvedValueOnce(mp4);
+    transcoder.extractThumbnail.mockResolvedValueOnce(frame);
+    zalo.sendVideo = armingSend();
+
+    await new OutboundHandler(deps).handle(
+      ownerEvent({ msgtype: "m.video", body: "IMG_1.MOV", url: "mxc://beeper.local/v", info: { mimetype: "video/quicktime" } }),
+    );
+
+    expect(transcoder.toH264Mp4).toHaveBeenCalledWith(expect.any(Buffer), "mov");
+    expect(transcoder.extractThumbnail).toHaveBeenCalledWith(mp4, "mp4");
+    expect(zalo.sendVideo).toHaveBeenCalledWith(
+      "t1",
+      "user",
+      expect.objectContaining({ video: mp4, filename: "IMG_1.mp4", thumbnail: frame, durationMs: 4000, width: 640, height: 360, caption: "" }),
+      expect.any(Function),
+    );
+  });
+
+  it("falls back to a file send when the video can't be made playable", async () => {
+    const { deps, echo, zalo, transcoder } = makeDeps();
+    transcoder.probe.mockResolvedValueOnce({ ...h264, videoCodec: "vp9", formatName: "matroska,webm" });
+    zalo.sendFile = armingSend();
+
+    await new OutboundHandler(deps).handle(
+      ownerEvent({ msgtype: "m.video", body: "clip.webm", url: "mxc://beeper.local/v", info: { mimetype: "video/webm" } }),
+    );
+
+    expect(zalo.sendVideo).not.toHaveBeenCalled();
+    expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "clip.webm", "", expect.any(Function));
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "file");
+  });
+
+  it("falls back to a file send when no thumbnail can be produced", async () => {
+    const { deps, zalo } = makeDeps(); // no ffprobe → trusts video/mp4; no ffmpeg → no frame
+    zalo.sendFile = armingSend();
+    await new OutboundHandler(deps).handle(
+      ownerEvent({ msgtype: "m.video", body: "clip.mp4", url: "mxc://beeper.local/v", info: { mimetype: "video/mp4" } }),
+    );
+    expect(zalo.sendVideo).not.toHaveBeenCalled();
+    expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "clip.mp4", "", expect.any(Function));
   });
 });

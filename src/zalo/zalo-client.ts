@@ -31,6 +31,40 @@ export interface ZaloClientOptions {
   onRecall?: (event: ZaloRecallEvent) => void;
   /** Inject a pre-built limiter (tests); defaults to a per-minute token bucket. */
   rateLimiter?: RateLimiter;
+  /** Cap on a media upload (incl. Zalo's websocket confirmation); default 180s. */
+  uploadTimeoutMs?: number;
+}
+
+// zca-js uploads non-image files over HTTP, then waits — with no timeout — for the
+// listener's websocket "file_done" event to learn the CDN url. If the listener is
+// down or the event is lost, the send would hang forever; cap it. Kept below the
+// echo suppressor's MEDIA_INFLIGHT_TTL_MS so a slow success can't outlive its marker.
+const DEFAULT_UPLOAD_TIMEOUT_MS = 180_000;
+
+/** Narrow view of zca-js upload results: only the URL fields the send APIs consume.
+ * Videos/files get `fileUrl` (from file_done); images get normal/hd/thumb urls. */
+interface UploadedAttachment {
+  fileType?: string;
+  fileUrl?: string;
+  normalUrl?: string;
+  hdUrl?: string;
+  thumbUrl?: string;
+}
+
+/** A native (inline-playable) Zalo video send. */
+export interface ZaloVideoSend {
+  /** H.264/AAC MP4 */
+  video: Buffer;
+  filename: `${string}.mp4`;
+  /** jpg/png/webp — zca-js routes the thumbnail upload by extension */
+  thumbnail: Buffer;
+  thumbnailFilename: `${string}.${string}`;
+  thumbnailWidth: number;
+  thumbnailHeight: number;
+  durationMs: number;
+  width: number;
+  height: number;
+  caption?: string;
 }
 
 interface ZaloClientEvents {
@@ -435,8 +469,11 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
   }
 
   /**
-   * Send a non-image attachment (video/file/audio) Beeper→Zalo via sendMessage.
-   * zca-js routes by the filename extension: .mp4 → video, others → file.
+   * Send a file attachment Beeper→Zalo via sendMessage — Zalo shows it as a
+   * downloadable file (an .mp4 here is a file too; use sendVideo for inline play).
+   * zca-js routes by the filename extension (jpg/png/webp → photo, gif → gif,
+   * anything else → asyncfile upload + file message). A caption on a non-image is
+   * posted by zca-js as a separate text message BEFORE the file. Returns all msgIds.
    */
   async sendFile(
     threadId: string,
@@ -451,15 +488,115 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
     const api = this.api; // re-read AFTER the wait — logout mid-wait must not use a dead api
     if (!api) throw new Error("Not logged in");
     onBeforeSend?.(); // AFTER the rate-limit wait — echo-suppression TTLs start at real send time
-    const res = await api.sendMessage(
-      { msg: caption, attachments: [{ data, filename, metadata: { totalSize: data.byteLength } }] },
-      threadId,
-      threadType === "group" ? ThreadType.Group : ThreadType.User,
+    // The upload inside sendMessage waits on the listener's file_done event — bound it
+    const res = await this.withUploadTimeout(
+      api.sendMessage(
+        { msg: caption, attachments: [{ data, filename, metadata: { totalSize: data.byteLength } }] },
+        threadId,
+        threadType === "group" ? ThreadType.Group : ThreadType.User,
+      ),
+      `sending ${filename}`,
     );
     const ids: string[] = [];
     if (res.message?.msgId != null) ids.push(String(res.message.msgId));
     for (const a of res.attachment ?? []) if (a?.msgId != null) ids.push(String(a.msgId));
     return ids;
+  }
+
+  /**
+   * Native Zalo voice note (Beeper→Zalo). zca-js sendVoice only posts a URL, so the
+   * audio (AAC/M4A — what Zalo's player expects) is first uploaded as a plain file;
+   * the upload result's `fileUrl` (from the file_done websocket event) is the voice
+   * URL. One rate-limit token covers upload + send, like sendImage.
+   */
+  async sendVoice(
+    threadId: string,
+    threadType: ZaloThreadType,
+    data: Buffer,
+    filename: `${string}.${string}`,
+    onBeforeSend?: () => void,
+  ): Promise<string[]> {
+    if (!this.api) throw new Error("Not logged in");
+    await this.rateLimiter.acquire();
+    const api = this.api; // re-read AFTER the wait — logout mid-wait must not use a dead api
+    if (!api) throw new Error("Not logged in");
+    const zaloType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    const [uploaded] = await this.upload(api, [{ data, filename, metadata: { totalSize: data.byteLength } }], threadId, zaloType);
+    const voiceUrl = uploaded?.fileUrl;
+    if (!voiceUrl) throw new Error("Zalo upload returned no fileUrl for the voice note");
+    onBeforeSend?.(); // after the upload: only the post itself produces the echo
+    const res = await api.sendVoice({ voiceUrl }, threadId, zaloType);
+    return res?.msgId != null ? [String(res.msgId)] : [];
+  }
+
+  /**
+   * Native, inline-playable Zalo video (Beeper→Zalo). Uploads the MP4 (→ `fileUrl`)
+   * and the thumbnail image (→ `normalUrl`, the full-size photo URL zca-js itself
+   * posts for photos) in one uploadAttachment call, then posts them via sendVideo.
+   * The caption travels inside the video message (sendVideo `msg` → title).
+   */
+  async sendVideo(threadId: string, threadType: ZaloThreadType, video: ZaloVideoSend, onBeforeSend?: () => void): Promise<string[]> {
+    if (!this.api) throw new Error("Not logged in");
+    await this.rateLimiter.acquire();
+    const api = this.api; // re-read AFTER the wait — logout mid-wait must not use a dead api
+    if (!api) throw new Error("Not logged in");
+    const zaloType = threadType === "group" ? ThreadType.Group : ThreadType.User;
+    const [videoUp, thumbUp] = await this.upload(
+      api,
+      [
+        { data: video.video, filename: video.filename, metadata: { totalSize: video.video.byteLength } },
+        {
+          data: video.thumbnail,
+          filename: video.thumbnailFilename,
+          metadata: { totalSize: video.thumbnail.byteLength, width: video.thumbnailWidth, height: video.thumbnailHeight },
+        },
+      ],
+      threadId,
+      zaloType,
+    );
+    const videoUrl = videoUp?.fileUrl;
+    const thumbnailUrl = thumbUp?.normalUrl || thumbUp?.hdUrl || thumbUp?.thumbUrl;
+    if (!videoUrl) throw new Error("Zalo upload returned no fileUrl for the video");
+    if (!thumbnailUrl) throw new Error("Zalo upload returned no url for the video thumbnail");
+    onBeforeSend?.(); // after the uploads: only the post itself produces the echo
+    const res = await api.sendVideo(
+      {
+        videoUrl,
+        thumbnailUrl,
+        msg: video.caption || undefined,
+        // zca-js substitutes 1280x720 for missing dimensions; 0 means "unknown" here
+        duration: video.durationMs > 0 ? Math.round(video.durationMs) : undefined,
+        width: video.width > 0 ? video.width : undefined,
+        height: video.height > 0 ? video.height : undefined,
+      },
+      threadId,
+      zaloType,
+    );
+    return res?.msgId != null ? [String(res.msgId)] : [];
+  }
+
+  /** uploadAttachment with a hard timeout; results keep the order of `sources`. */
+  private async upload(
+    api: API,
+    sources: Array<{ data: Buffer; filename: `${string}.${string}`; metadata: { totalSize: number; width?: number; height?: number } }>,
+    threadId: string,
+    zaloType: ThreadType,
+  ): Promise<Array<UploadedAttachment | undefined>> {
+    const results = await this.withUploadTimeout(api.uploadAttachment(sources, threadId, zaloType), `upload of ${sources.map((s) => s.filename).join(", ")}`);
+    return results as unknown as Array<UploadedAttachment | undefined>;
+  }
+
+  private withUploadTimeout<T>(work: Promise<T>, what: string): Promise<T> {
+    const ms = this.opts.uploadTimeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`${what} timed out after ${Math.round(ms / 1000)}s — no upload confirmation from Zalo (is the listener connected?)`)),
+        ms,
+      );
+    });
+    // race() subscribes to `work`, so a late rejection after the timeout is still handled
+    return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
   }
 
   /**

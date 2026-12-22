@@ -233,3 +233,154 @@ describe("ZaloClient undo (recall) normalization", () => {
     expect(emitted).toHaveLength(0);
   });
 });
+
+// Voice/video go through uploadAttachment (CDN url) + sendVoice/sendVideo. URL
+// fields per zca-js: video/others → fileUrl (from the file_done ws event), image →
+// normalUrl/hdUrl/thumbUrl.
+describe("ZaloClient native voice/video sends", () => {
+  function mediaApi() {
+    const { api } = stubApi();
+    const calls: string[] = [];
+    const extra = {
+      uploadAttachment: vi.fn(async (sources: Array<{ filename: string }>) => {
+        calls.push("upload");
+        return sources.map((s) =>
+          s.filename.endsWith(".jpg")
+            ? { fileType: "image", normalUrl: "https://photo.zdn.vn/thumb-normal.jpg", hdUrl: "https://photo.zdn.vn/thumb-hd.jpg", thumbUrl: "https://photo.zdn.vn/t.jpg" }
+            : { fileType: s.filename.endsWith(".mp4") ? "video" : "others", fileUrl: `https://files.zdn.vn/${s.filename}`, fileId: "1" },
+        );
+      }),
+      sendVoice: vi.fn(async () => {
+        calls.push("sendVoice");
+        return { msgId: "v1" };
+      }),
+      sendVideo: vi.fn(async () => {
+        calls.push("sendVideo");
+        return { msgId: 777 };
+      }),
+    };
+    Object.assign(api, extra);
+    return { api: api as API & typeof extra, calls };
+  }
+
+  it("sendVoice uploads the m4a, arms after the upload, and posts its fileUrl", async () => {
+    const { client, limiter } = makeClient();
+    const { api, calls } = mediaApi();
+    setApi(client, api);
+    const onBeforeSend = vi.fn(() => calls.push("arm"));
+
+    const ids = await client.sendVoice("g1", "group", Buffer.from("m4a"), "voice.m4a", onBeforeSend);
+
+    expect(ids).toEqual(["v1"]);
+    expect(limiter.acquire).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual(["upload", "arm", "sendVoice"]);
+    expect(api.uploadAttachment).toHaveBeenCalledWith([{ data: Buffer.from("m4a"), filename: "voice.m4a", metadata: { totalSize: 3 } }], "g1", 1);
+    expect(api.sendVoice).toHaveBeenCalledWith({ voiceUrl: "https://files.zdn.vn/voice.m4a" }, "g1", 1);
+  });
+
+  it("sendVideo uploads video + thumbnail together and posts fileUrl + normalUrl", async () => {
+    const { client } = makeClient();
+    const { api, calls } = mediaApi();
+    setApi(client, api);
+    const onBeforeSend = vi.fn(() => calls.push("arm"));
+
+    const ids = await client.sendVideo(
+      "u1",
+      "user",
+      {
+        video: Buffer.from("mp4"),
+        filename: "clip.mp4",
+        thumbnail: Buffer.from("jpg"),
+        thumbnailFilename: "thumb.jpg",
+        thumbnailWidth: 320,
+        thumbnailHeight: 180,
+        durationMs: 5500.4,
+        width: 1280,
+        height: 720,
+        caption: "hi",
+      },
+      onBeforeSend,
+    );
+
+    expect(ids).toEqual(["777"]);
+    expect(calls).toEqual(["upload", "arm", "sendVideo"]);
+    expect(api.uploadAttachment.mock.calls[0]?.[0]).toEqual([
+      { data: Buffer.from("mp4"), filename: "clip.mp4", metadata: { totalSize: 3 } },
+      { data: Buffer.from("jpg"), filename: "thumb.jpg", metadata: { totalSize: 3, width: 320, height: 180 } },
+    ]);
+    expect(api.sendVideo).toHaveBeenCalledWith(
+      {
+        videoUrl: "https://files.zdn.vn/clip.mp4",
+        thumbnailUrl: "https://photo.zdn.vn/thumb-normal.jpg",
+        msg: "hi",
+        duration: 5500,
+        width: 1280,
+        height: 720,
+      },
+      "u1",
+      0,
+    );
+  });
+
+  it("does not arm or send when the upload yields no fileUrl", async () => {
+    const { client } = makeClient();
+    const { api } = mediaApi();
+    api.uploadAttachment.mockResolvedValueOnce([{ fileType: "others" }] as never);
+    setApi(client, api);
+    const onBeforeSend = vi.fn();
+
+    await expect(client.sendVoice("u1", "user", Buffer.from("x"), "voice.m4a", onBeforeSend)).rejects.toThrow(/no fileUrl/);
+    expect(onBeforeSend).not.toHaveBeenCalled();
+    expect(api.sendVoice).not.toHaveBeenCalled();
+  });
+
+  it("times out an upload whose file_done confirmation never arrives", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client } = makeClient({ uploadTimeoutMs: 1_000 });
+      const { api } = mediaApi();
+      api.uploadAttachment.mockImplementationOnce(() => new Promise(() => {})); // listener never confirms
+      setApi(client, api);
+      const onBeforeSend = vi.fn();
+
+      const pending = client.sendVoice("u1", "user", Buffer.from("x"), "voice.m4a", onBeforeSend).catch((e: Error) => e);
+      await vi.advanceTimersByTimeAsync(1_001);
+      expect(((await pending) as Error).message).toMatch(/timed out/);
+      expect(onBeforeSend).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds sendFile (upload + file_done wait inside sendMessage) by the same timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client } = makeClient({ uploadTimeoutMs: 1_000 });
+      const { api } = stubApi();
+      vi.mocked(api.sendMessage).mockImplementationOnce(() => new Promise(() => {}));
+      setApi(client, api);
+
+      const pending = client.sendFile("u1", "user", Buffer.from("x"), "a.pdf").catch((e: Error) => e);
+      await vi.advanceTimersByTimeAsync(1_001);
+      expect(((await pending) as Error).message).toMatch(/sending a\.pdf timed out/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("aborts voice/video sends when logout happens during the rate-limit wait", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { client } = makeClient({ rateLimiter: { acquire: vi.fn(() => gate) } as unknown as RateLimiter });
+    const { api } = mediaApi();
+    setApi(client, api);
+
+    const pending = client.sendVoice("u1", "user", Buffer.from("x"), "voice.m4a").catch((e: Error) => e);
+    setApi(client, null);
+    release();
+    expect(((await pending) as Error).message).toBe("Not logged in");
+    expect(api.uploadAttachment).not.toHaveBeenCalled();
+  });
+});
