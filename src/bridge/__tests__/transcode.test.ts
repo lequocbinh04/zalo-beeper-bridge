@@ -79,13 +79,18 @@ describe("Transcoder without ffmpeg", () => {
   });
 
   it("leaves no temp directories behind", async () => {
-    const before = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("zalo-bridge-media-")).length;
-    vi.spyOn(console, "warn").mockImplementation(() => {});
-    const tc = new Transcoder({ ffmpegPath: "/nonexistent/ffmpeg" });
-    await tc.toOggOpus(Buffer.from("x"), "m4a");
-    vi.mocked(console.warn).mockRestore();
-    const after = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("zalo-bridge-media-")).length;
-    expect(after).toBe(before);
+    // A private tmp root: counting os.tmpdir() races other test files that
+    // transcode in parallel vitest workers (flaked once after merging).
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "transcode-test-"));
+    try {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const tc = new Transcoder({ ffmpegPath: "/nonexistent/ffmpeg", tmpRoot: root });
+      await tc.toOggOpus(Buffer.from("x"), "m4a");
+      vi.mocked(console.warn).mockRestore();
+      expect(fs.readdirSync(root)).toEqual([]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

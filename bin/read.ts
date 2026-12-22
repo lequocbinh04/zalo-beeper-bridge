@@ -7,7 +7,7 @@ const [target = "Dean", limitArg = "10"] = process.argv.slice(2);
 const limit = Number.parseInt(limitArg, 10) || 10;
 
 const root = path.resolve(process.cwd());
-const cfg = yaml.load(fs.readFileSync(path.join(root, "config.yaml"), "utf8")) as any;
+const cfg = yaml.load(fs.readFileSync(path.join(root, "config.yaml"), "utf8")) as { bridge?: { dbPath?: string } };
 
 const db = new Database(path.join(root, cfg.bridge?.dbPath || "bridge.db"));
 

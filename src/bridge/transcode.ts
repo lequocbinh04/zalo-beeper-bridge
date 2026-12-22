@@ -16,6 +16,8 @@ export interface TranscoderOptions {
   ffprobePath?: string;
   /** Hard cap per ffmpeg/ffprobe run; the process is SIGKILLed past it. */
   timeoutMs?: number;
+  /** Parent dir for per-run scratch dirs (default os.tmpdir()); tests isolate it. */
+  tmpRoot?: string;
 }
 
 export interface MediaProbe {
@@ -66,6 +68,7 @@ export class Transcoder {
   private readonly ffmpegPath: string;
   private readonly ffprobePath: string;
   private readonly timeoutMs: number;
+  private readonly tmpRoot: string;
   // Missing-binary warnings are logged once per binary — a bridge without ffmpeg
   // would otherwise warn on every voice note for months.
   private readonly warnedMissing = new Set<string>();
@@ -74,6 +77,7 @@ export class Transcoder {
     this.ffmpegPath = opts.ffmpegPath || "ffmpeg";
     this.ffprobePath = opts.ffprobePath || "ffprobe";
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.tmpRoot = opts.tmpRoot ?? os.tmpdir();
   }
 
   /** Duration/dimensions/codecs of a media buffer, or null when ffprobe is unavailable or fails. */
@@ -170,7 +174,7 @@ export class Transcoder {
   private async withTempDir<T>(fn: (dir: string) => Promise<T | null>): Promise<T | null> {
     let dir: string | null = null;
     try {
-      dir = await fs.mkdtemp(path.join(os.tmpdir(), "zalo-bridge-media-"));
+      dir = await fs.mkdtemp(path.join(this.tmpRoot, "zalo-bridge-media-"));
       return await fn(dir);
     } catch (err) {
       console.warn("[transcode] temp file handling failed:", (err as Error).message);

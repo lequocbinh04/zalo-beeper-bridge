@@ -13,8 +13,11 @@ if (!target || !message) {
 }
 
 const root = path.resolve(process.cwd());
-const cfg = yaml.load(fs.readFileSync(path.join(root, "config.yaml"), "utf8")) as any;
-const reg = yaml.load(fs.readFileSync(path.join(root, "registration.yaml"), "utf8")) as any;
+const cfg = yaml.load(fs.readFileSync(path.join(root, "config.yaml"), "utf8")) as {
+  bridge?: { dbPath?: string };
+  matrix: { homeserverUrl: string; owner: string };
+};
+const reg = yaml.load(fs.readFileSync(path.join(root, "registration.yaml"), "utf8")) as { as_token: string };
 
 const db = new Database(path.join(root, cfg.bridge?.dbPath || "bridge.db"));
 
