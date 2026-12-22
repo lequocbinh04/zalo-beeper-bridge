@@ -130,16 +130,16 @@ describe("sticker mxc cache bound", () => {
     vi.stubGlobal("fetch", vi.fn(async () => fakeResponse(200, { "content-type": "image/png" })));
 
     for (let id = 1; id <= 250; id++) {
-      await bridgeInboundSticker(intent, "!r:x", id, `https://media.zdn.vn/s/${id}.png`, 1000);
+      await bridgeInboundSticker(intent, "!r:x", { id, catId: 1 }, `https://media.zdn.vn/s/${id}.png`, 1000);
     }
     expect(uploadContent).toHaveBeenCalledTimes(250);
 
     // sticker 1 fell out of the bounded cache → downloaded + uploaded again
-    await bridgeInboundSticker(intent, "!r:x", 1, "https://media.zdn.vn/s/1.png", 1000);
+    await bridgeInboundSticker(intent, "!r:x", { id: 1, catId: 1 }, "https://media.zdn.vn/s/1.png", 1000);
     expect(uploadContent).toHaveBeenCalledTimes(251);
 
     // the most recently used sticker is still cached → no new upload
-    await bridgeInboundSticker(intent, "!r:x", 250, "https://media.zdn.vn/s/250.png", 1000);
+    await bridgeInboundSticker(intent, "!r:x", { id: 250, catId: 1 }, "https://media.zdn.vn/s/250.png", 1000);
     expect(uploadContent).toHaveBeenCalledTimes(251);
   });
 });
@@ -460,15 +460,17 @@ describe("encrypted rooms (E2EE): every upload is an encrypted attachment", () =
     const { intent, uploads, uploadContent, sendEvent } = encryptedIntent();
     const id = 987_654; // distinct from the bounded-cache test's ids
 
-    await bridgeInboundSticker(intent, "!plain:x", id, "https://sticker.zdn.vn/s.webp", 1000, {}, vi.fn(async () => false));
-    await bridgeInboundSticker(intent, ROOM, id, "https://sticker.zdn.vn/s.webp", 1000, {}, encryptedRoom());
-    await bridgeInboundSticker(intent, "!enc2:x", id, "https://sticker.zdn.vn/s.webp", 1000, {}, encryptedRoom());
+    await bridgeInboundSticker(intent, "!plain:x", { id, catId: 10130, type: 7 }, "https://sticker.zdn.vn/s.webp", 1000, {}, vi.fn(async () => false));
+    await bridgeInboundSticker(intent, ROOM, { id, catId: 10130, type: 7 }, "https://sticker.zdn.vn/s.webp", 1000, {}, encryptedRoom());
+    await bridgeInboundSticker(intent, "!enc2:x", { id, catId: 10130, type: 7 }, "https://sticker.zdn.vn/s.webp", 1000, {}, encryptedRoom());
 
     const [plain, enc1, enc2] = sendEvent.mock.calls.map((c) => c[2]);
     expect(plain).toMatchObject({ url: "mxc://beeper.local/enc1" }); // the plain upload
     expect(enc1).not.toHaveProperty("url");
     expectEncryptedUpload(uploads, enc1?.file, Buffer.from(PNG));
     expect(enc2?.file).toEqual(enc1?.file); // second encrypted room re-uses the encrypted upload
+    // the Zalo identity travels inside the content, which the E2EE intent encrypts whole
+    for (const c of [plain, enc1, enc2]) expect(c).toMatchObject({ "com.zalo.sticker": { id, catId: 10130, type: 7 } });
     expect(uploadContent).toHaveBeenCalledTimes(2);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(sendEvent.mock.calls.every((c) => c[1] === "m.sticker")).toBe(true);
@@ -483,7 +485,7 @@ describe("encrypted rooms (E2EE): every upload is an encrypted attachment", () =
     });
 
     await expect(bridgeInboundPhoto(intent, ROOM, { url: "https://photo.zdn.vn/p.jpg" }, 1000, {}, broken)).rejects.toThrow("state unavailable");
-    await expect(bridgeInboundSticker(intent, ROOM, 1234, "https://sticker.zdn.vn/s.webp", 1000, {}, broken)).rejects.toThrow("state unavailable");
+    await expect(bridgeInboundSticker(intent, ROOM, { id: 1234, catId: 1 }, "https://sticker.zdn.vn/s.webp", 1000, {}, broken)).rejects.toThrow("state unavailable");
     expect(fetchMock).not.toHaveBeenCalled();
     expect(uploadContent).not.toHaveBeenCalled();
     expect(sendMessage).not.toHaveBeenCalled();

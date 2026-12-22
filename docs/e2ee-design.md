@@ -259,8 +259,9 @@ All uploads to rooms go through `room-media.ts` `uploadRoomMedia(uploader, data,
 | Path | Behaviour in an encrypted room |
 |---|---|
 | Zalo→Beeper photo, video (+ CDN or ffmpeg thumbnail), voice note, file, GIF (`media-handler.ts`) | Encrypted attachment; `file` and `info.thumbnail_file`. |
-| Zalo→Beeper sticker | `m.sticker` with `file`. This is the same shape mautrix bridges send to Beeper. Separate encrypted cache. |
+| Zalo→Beeper sticker | `m.sticker` with `file`. This is the same shape mautrix bridges send to Beeper. Separate encrypted cache. The Zalo identity (`com.zalo.sticker`) is encrypted with the rest of the content. |
 | Beeper→Zalo media (`outbound-handler.ts` `handleMedia`) | `mediaSource(content)` picks `file.url`. The download is decrypted with `decryptAttachment` (SHA-256 verified first) before transcoding or sending. A mismatch posts a failure notice; ciphertext never reaches Zalo. The type comes from `info.mimetype`. |
+| Beeper→Zalo sticker (`handleSticker`) | A sticker carrying `com.zalo.sticker` is re-sent natively with `sendSticker`; nothing is downloaded. Any other sticker goes through `handleMedia` as above (decrypted, then sent as a photo). |
 | Beeper→Zalo video thumbnail | `info.thumbnail_file` is decrypted the same way. If it fails, the bridge falls back to an ffmpeg frame. |
 | Login QR (`bot-commands.ts`) | Encrypted attachment if the management room is encrypted. If the room state can't be read, no QR is posted. |
 | History (`historical-send.ts`) | `m.room.encrypted` through `batch_send` or `?ts=` (see §2). |

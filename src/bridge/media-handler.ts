@@ -8,7 +8,9 @@
 import { imageSize } from "image-size";
 import type { Intent } from "matrix-appservice-bridge";
 import { mediaRef, mustEncryptMedia, thumbnailRef, uploadRoomMedia, type RoomEncryptionCheck, type UploadedMedia } from "../matrix/e2ee/room-media.ts";
+import { stickerIdentity, ZALO_STICKER_KEY } from "./sticker.ts";
 import { extForMime, Transcoder } from "./transcode.ts";
+import type { ZaloStickerRef } from "../zalo/types.ts";
 
 export interface InboundPhoto {
   url: string;
@@ -169,22 +171,24 @@ function rememberSticker(key: string, entry: StickerUpload): void {
 /**
  * Renders a Zalo sticker as a native Matrix m.sticker event. In encrypted rooms it
  * carries `file` instead of `url`, like the stickers mautrix bridges send to Beeper.
+ * The Zalo identity rides along under ZALO_STICKER_KEY so the owner sending (or
+ * forwarding) this sticker from Beeper re-sends the real Zalo sticker.
  */
 export async function bridgeInboundSticker(
   intent: Intent,
   roomId: string,
-  stickerId: number,
+  sticker: ZaloStickerRef,
   imageUrl: string,
   maxBytes: number,
   extra?: Record<string, unknown>,
   isRoomEncrypted?: RoomEncryptionCheck,
 ): Promise<MediaResult> {
   const encrypted = await mustEncryptMedia(isRoomEncrypted, intent.matrixClient, roomId);
-  const key = stickerCacheKey(stickerId, encrypted);
+  const key = stickerCacheKey(sticker.id, encrypted);
   let cached = stickerUploadCache.get(key);
   if (!cached) {
     const { buffer, mimetype } = await fetchMediaCapped(imageUrl, maxBytes);
-    const media = await uploadRoomMedia(intent, buffer, { type: mimetype, name: `zalo-sticker-${stickerId}` }, encrypted);
+    const media = await uploadRoomMedia(intent, buffer, { type: mimetype, name: `zalo-sticker-${sticker.id}` }, encrypted);
     cached = { media, mimetype, size: buffer.byteLength };
     rememberSticker(key, cached);
   }
@@ -192,6 +196,7 @@ export async function bridgeInboundSticker(
     body: "sticker",
     ...mediaRef(cached.media),
     info: { mimetype: cached.mimetype, size: cached.size },
+    [ZALO_STICKER_KEY]: stickerIdentity(sticker),
     ...extra,
   });
   return { eventId: event_id };

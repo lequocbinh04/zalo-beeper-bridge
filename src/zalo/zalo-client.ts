@@ -10,7 +10,17 @@ import { ListenerManager } from "./listener-manager.ts";
 import { inspectRawFrame } from "./raw-frame-tap.ts";
 import { RateLimiter } from "./rate-limiter.ts";
 import { convertSyncedConversation, emptyStats, type ConvertedConversation, type SyncConversionStats } from "./sync-history.ts";
-import type { RawZaloMessage, ZaloMention, ZaloMessage, ZaloQuotePayload, ZaloReactionEvent, ZaloSeenEvent, ZaloThreadType, ZaloTypingEvent } from "./types.ts";
+import type {
+  RawZaloMessage,
+  ZaloMention,
+  ZaloMessage,
+  ZaloQuotePayload,
+  ZaloReactionEvent,
+  ZaloSeenEvent,
+  ZaloStickerRef,
+  ZaloThreadType,
+  ZaloTypingEvent,
+} from "./types.ts";
 
 /** A message was recalled (unsent) in Zalo — from any participant, any device. */
 export interface ZaloRecallEvent {
@@ -703,6 +713,35 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
     } catch {
       // typing is fire-and-forget
     }
+  }
+
+  /**
+   * Send a Zalo sticker natively (Beeper→Zalo) via zca-js sendSticker. A sticker
+   * without `type` (phone-synced history carries none) is looked up first with
+   * getStickersDetail. Both calls are rate-limited; onBeforeSend fires after the
+   * wait, right before the send. Returns the sent msgId (null if Zalo omits it).
+   */
+  async sendSticker(threadId: string, threadType: ZaloThreadType, sticker: ZaloStickerRef, onBeforeSend?: () => void): Promise<string | null> {
+    if (!this.api) throw new Error("Not logged in");
+    let type = sticker.type;
+    if (!type) {
+      await this.rateLimiter.acquire();
+      const lookupApi = this.api; // re-read AFTER the wait
+      if (!lookupApi) throw new Error("Not logged in");
+      const details = await lookupApi.getStickersDetail(sticker.id);
+      type = (details.find((d) => d?.id === sticker.id) ?? details[0])?.type;
+      if (!type) throw new Error(`Zalo returned no details for sticker ${sticker.id}`);
+    }
+    await this.rateLimiter.acquire();
+    const api = this.api; // re-read AFTER the wait — logout mid-wait must not use a dead api
+    if (!api) throw new Error("Not logged in");
+    onBeforeSend?.(); // AFTER the rate-limit wait — echo-suppression TTLs start at real send time
+    const res = await api.sendSticker(
+      { id: sticker.id, cateId: sticker.catId, type },
+      threadId,
+      threadType === "group" ? ThreadType.Group : ThreadType.User,
+    );
+    return res?.msgId != null ? String(res.msgId) : null;
   }
 
   /**

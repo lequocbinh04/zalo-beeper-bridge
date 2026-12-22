@@ -1,6 +1,6 @@
 // Outbound pipeline: owner's Matrix events in a portal room → Zalo thread.
-// Handles text (+reply quote, +edit), images, voice notes, videos, files,
-// reactions, and recalls. Work runs on a per-portal FIFO queue: handle() returns
+// Handles text (+reply quote, +edit), images, stickers, voice notes, videos,
+// files, reactions, and recalls. Work runs on a per-portal FIFO queue: handle() returns
 // as soon as the event is queued, so a slow media send (transcode + upload, up to
 // minutes) neither holds the appservice transaction ack — stalling every portal —
 // nor lets the owner's next message overtake it within the same conversation.
@@ -13,10 +13,12 @@ import type { EchoMediaKind, EchoSuppressor } from "./echo-suppressor.ts";
 import { downloadMatrixMedia } from "./media-handler.ts";
 import { decryptAttachment, mediaSource, type EncryptedFile } from "../matrix/e2ee/attachments.ts";
 import { mentionsFromUserIds, parseOutboundMentions } from "./mentions.ts";
+import { isAnimatedWebp, parseZaloStickerRef, webpFirstFrame } from "./sticker.ts";
 import type { MappingStore, PortalRow } from "./mapping-store.ts";
 import { extForMime, isZaloPlayableMp4, Transcoder } from "./transcode.ts";
 import { ZCA_UPLOAD_CALLBACK_TTL_MS, ZaloUploadTimeoutError } from "../zalo/errors.ts";
 import type { ZaloClient } from "../zalo/zalo-client.ts";
+import type { ZaloStickerRef } from "../zalo/types.ts";
 
 /** Removes the Matrix rich-reply fallback ("> <@user> quoted text" lines + blank line). */
 export function stripReplyFallback(body: string): string {
@@ -33,7 +35,7 @@ export function stripReplyFallback(body: string): string {
 export const SELF_BRIDGE_MARKER = "com.zalo-bridge.self";
 
 const MIME_EXT: Record<string, string> = {
-  "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp",
+  "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp", "image/apng": "png",
   // Not photos to zca-js: these must keep their real extension so they go out as files
   "image/heic": "heic", "image/heif": "heif", "image/avif": "avif", "image/bmp": "bmp", "image/tiff": "tiff",
   "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm",
@@ -86,11 +88,16 @@ export function zaloPhotoFilename(filename: `${string}.${string}`): `${string}.$
   return ZALO_IMAGE_EXTS.has(ext) ? (`${filename.slice(0, dot)}.${ext}` as `${string}.${string}`) : null;
 }
 
+/** m.image, and m.sticker (a non-Zalo sticker goes to Zalo as a photo). */
+function isImageMsgtype(msgtype: string): boolean {
+  return msgtype === "m.image" || msgtype === "m.sticker";
+}
+
 /** Build a `name.ext` filename — zca-js routes attachments by extension. */
 export function buildFilename(msgtype: string, nameHint: string | undefined, mimetype: string): `${string}.${string}` {
   const base = (nameHint || msgtype.replace("m.", "")).replace(/[^a-zA-Z0-9._-]/g, "_");
   if (/\.[a-zA-Z0-9]{2,4}$/.test(base)) return base as `${string}.${string}`; // hint already has an extension
-  const ext = MIME_EXT[mimetype.split(";")[0]!] ?? (msgtype === "m.image" ? "jpg" : "bin");
+  const ext = MIME_EXT[mimetype.split(";")[0]!] ?? (isImageMsgtype(msgtype) ? "jpg" : "bin");
   return `${base}.${ext}` as `${string}.${string}`;
 }
 
@@ -165,7 +172,8 @@ export class OutboundHandler {
   private admit(event: WeakEvent): boolean {
     // Reactions and redactions are owner-only signals checked by their handlers
     if (event.type === "m.reaction" || event.type === "m.room.redaction") return true;
-    if (event.type !== "m.room.message") return false;
+    // Stickers are their own event type but get exactly the message guards below
+    if (event.type !== "m.room.message" && event.type !== "m.sticker") return false;
 
     // Deterministic anti-loop: the bridge marks messages it double-puppets as the
     // owner (mirroring the owner's Zalo-app messages). Never send those back to Zalo.
@@ -192,7 +200,58 @@ export class OutboundHandler {
   private async dispatch(event: WeakEvent, portal: PortalRow): Promise<void> {
     if (event.type === "m.reaction") await this.handleReaction(event, portal);
     else if (event.type === "m.room.redaction") await this.handleRedaction(event, portal);
+    else if (event.type === "m.sticker") await this.handleSticker(event, portal);
     else await this.handleMessage(event, portal);
+  }
+
+  /**
+   * m.sticker → Zalo. A sticker the bridge brought in from Zalo carries its Zalo
+   * identity (ZALO_STICKER_KEY) and goes back as the real Zalo sticker. Any other
+   * sticker (Beeper, Messenger, Telegram) goes out as a photo, via the media path:
+   * same download, decryption in encrypted rooms, echo markers and msgId records.
+   * A sticker sent as a reply goes without the quote (sendSticker takes none).
+   */
+  private async handleSticker(event: WeakEvent, portal: PortalRow): Promise<void> {
+    const content = (event.content ?? {}) as Record<string, unknown>;
+    const source = mediaSource(content);
+    const native = parseZaloStickerRef(content);
+    if (native) {
+      const error = await this.sendNativeSticker(event, portal, native);
+      if (!error) return;
+      if (!source) {
+        await this.notice(portal.room_id, `⚠ Failed to send sticker to Zalo: ${error.message}`);
+        return;
+      }
+      console.warn(`[outbound] native Zalo sticker ${native.id} failed (${error.message}) — sending its image instead`);
+    }
+    if (!source) {
+      await this.notice(portal.room_id, "[bridge] this sticker has no image to send to Zalo");
+      return;
+    }
+    // Neither caption nor file name: a sticker's body is its description ("😀", "sticker")
+    const media: MatrixMediaContent = { info: (content as MatrixMediaContent).info };
+    const mimetype = media.info?.mimetype ?? "";
+    // Video stickers (Telegram webm) take the video path; Lottie/JSON etc. go as a file
+    const msgtype = mimetype.startsWith("video/") ? "m.video" : mimetype && !mimetype.startsWith("image/") ? "m.file" : "m.sticker";
+    await this.handleMedia(event, portal, msgtype, source, msgtype === "m.sticker" ? media : { ...media, body: "sticker" });
+  }
+
+  /** zca-js sendSticker; returns the error instead of throwing so the caller can fall back. */
+  private async sendNativeSticker(event: WeakEvent, portal: PortalRow, sticker: ZaloStickerRef): Promise<Error | null> {
+    const armed: number[] = [];
+    try {
+      const msgId = await this.deps.zalo.sendSticker(portal.thread_id, portal.thread_type, sticker, () => {
+        armed.push(this.deps.echo.expectMedia(portal.thread_id, "sticker"));
+      });
+      // The msgId → event mapping makes reactions, recall and replies work on it
+      if (msgId) this.deps.store.recordMessage(msgId, portal.room_id, event.event_id ?? null, "outbound");
+      else if (event.event_id) this.deps.store.markOutboundHandled(event.event_id, portal.room_id);
+      for (const token of armed) this.deps.echo.settleMedia(portal.thread_id, "sticker", token, msgId ? [msgId] : []);
+      return null;
+    } catch (err) {
+      for (const token of armed) this.deps.echo.cancelMedia(portal.thread_id, "sticker", token);
+      return err instanceof Error ? err : new Error(String(err));
+    }
   }
 
   private async handleMessage(event: WeakEvent, portal: PortalRow): Promise<void> {
@@ -308,7 +367,7 @@ export class OutboundHandler {
     // MSC2530 caption: only when `filename` is present and body differs from it.
     // Without `filename`, body IS the file name — sending it as a caption would post
     // a stray "report.pdf" text before every file from older clients.
-    const caption = content.filename && content.body && content.body !== content.filename ? content.body : "";
+    const caption = msgtype !== "m.sticker" && content.filename && content.body && content.body !== content.filename ? content.body : "";
     // Echo markers arm at REAL send time — the zalo client invokes onBeforeSend
     // after its rate-limit wait, immediately before the send. Arming before the
     // wait (the queue can hold a send for many seconds) would let the suppression
@@ -329,16 +388,24 @@ export class OutboundHandler {
       const downloaded = await downloadMatrixMedia(this.deps.homeserverUrl, this.deps.matrixToken, source.mxc, this.deps.mediaMaxBytes);
       // Encrypted attachment: the hash is verified before decrypting, and a mismatch
       // throws (→ failure notice) — ciphertext is never forwarded to Zalo.
-      const data = source.file ? decryptAttachment(downloaded.buffer, source.file) : downloaded.buffer;
+      let data = source.file ? decryptAttachment(downloaded.buffer, source.file) : downloaded.buffer;
       // The real type travels in the event; an encrypted download is application/octet-stream
       const mimetype = content.info?.mimetype ?? downloaded.mimetype;
+      if (msgtype === "m.sticker" && isAnimatedWebp(data)) {
+        // Zalo's photo path isn't known to take animated WebP (and ffmpeg can't
+        // decode it to make a GIF): send the first frame as a still sticker image
+        const still = webpFirstFrame(data);
+        if (still) data = still;
+        else console.warn("[outbound] animated WebP sticker could not be parsed — sending it as-is");
+      }
       // m.image names itself from `filename` only — its body is usually a caption or a generic label
-      const nameHint = msgtype === "m.image" ? content.filename : (content.filename ?? (caption ? undefined : content.body));
+      const nameHint = isImageMsgtype(msgtype) ? content.filename : (content.filename ?? (caption ? undefined : content.body));
       const filename = buildFilename(msgtype, nameHint, mimetype);
       let msgIds: string[];
       // Only formats zca-js really uploads as a photo take the photo path; HEIC/BMP/
-      // AVIF etc. would be uploaded — and echoed back — as files, dodging the image marker
-      const photoName = msgtype === "m.image" ? zaloPhotoFilename(filename) : null;
+      // AVIF etc. would be uploaded — and echoed back — as files, dodging the image marker.
+      // A GIF sticker stays animated: zca-js sends .gif through its own gif path.
+      const photoName = isImageMsgtype(msgtype) ? zaloPhotoFilename(filename) : null;
       if (photoName) {
         let width = 0;
         let height = 0;
@@ -350,7 +417,7 @@ export class OutboundHandler {
           // dimensions optional
         }
         msgIds = await this.deps.zalo.sendImage(portal.thread_id, portal.thread_type, data, photoName, width, height, caption, armer("image", true));
-      } else if (msgtype === "m.image") {
+      } else if (isImageMsgtype(msgtype)) {
         msgIds = await this.sendAsFile(portal, data, filename, caption, armer);
       } else if (msgtype === "m.audio" && content["org.matrix.msc3245.voice"] !== undefined) {
         msgIds = await this.sendVoiceNote(portal, data, mimetype, filename, armer, content.info?.duration);

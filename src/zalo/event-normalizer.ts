@@ -13,6 +13,7 @@ interface PhotoContent {
 interface StickerContent {
   id?: number;
   catId?: number;
+  type?: number; // needed by sendSticker to send it back; absent in phone-sync rows
 }
 
 /**
@@ -200,7 +201,7 @@ function normalizeContent(msgType: string, content: unknown): ZaloContent {
   if (msgType === "chat.sticker" && typeof content === "object" && content !== null) {
     const sticker = content as StickerContent;
     if (typeof sticker.id === "number" && typeof sticker.catId === "number") {
-      return { kind: "sticker", id: sticker.id, catId: sticker.catId };
+      return { kind: "sticker", id: sticker.id, catId: sticker.catId, ...(typeof sticker.type === "number" ? { type: sticker.type } : {}) };
     }
   }
   if (isRecord(content)) {

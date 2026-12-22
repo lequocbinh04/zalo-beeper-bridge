@@ -4,7 +4,9 @@
 // duplicates when the TTL outlives a queued send).
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { WeakEvent } from "matrix-appservice-bridge";
-import { OutboundHandler, type OutboundHandlerDeps } from "../outbound-handler.ts";
+import { OutboundHandler, SELF_BRIDGE_MARKER, type OutboundHandlerDeps } from "../outbound-handler.ts";
+import { isAnimatedWebp } from "../sticker.ts";
+import { ANIMATED_WEBP } from "./webp-fixtures.ts";
 import type { PortalRow } from "../mapping-store.ts";
 import { downloadMatrixMedia } from "../media-handler.ts";
 import { encryptAttachment, toEncryptedFile } from "../../matrix/e2ee/attachments.ts";
@@ -50,13 +52,14 @@ function makeDeps() {
   const echo = mockEcho();
   // Loose Mock typing: sendImage/sendFile get re-stubbed with the full
   // (threadId, …, caption, onBeforeSend) signature in several tests
-  const zalo: { ownId: string } & Record<"sendText" | "sendImage" | "sendFile" | "sendVoice" | "sendVideo" | "react" | "recall", ReturnType<typeof vi.fn>> = {
+  const zalo: { ownId: string } & Record<"sendText" | "sendImage" | "sendFile" | "sendVoice" | "sendVideo" | "sendSticker" | "react" | "recall", ReturnType<typeof vi.fn>> = {
     ownId: "selfuid",
     sendText: vi.fn(async () => ({ msgId: "m1" })),
     sendImage: vi.fn(async () => ["m1"]),
     sendFile: vi.fn(async () => ["m1"]),
     sendVoice: vi.fn(async () => ["m1"]),
     sendVideo: vi.fn(async () => ["m1"]),
+    sendSticker: vi.fn(async (..._args: unknown[]): Promise<string | null> => "m1"),
     react: vi.fn(async () => {}),
     recall: vi.fn(async () => {}),
   };
@@ -776,5 +779,153 @@ describe("OutboundHandler send failures", () => {
     await drained(deps).handle(ownerEvent({ msgtype: "m.video", body: "long.mov", url: "mxc://beeper.local/v", info: { mimetype: "video/quicktime" } }));
     expect(transcoder.toH264Mp4).not.toHaveBeenCalled();
     expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "long.mov", "", expect.any(Function));
+  });
+});
+
+describe("OutboundHandler stickers (m.sticker)", () => {
+  const ZALO_STICKER = { id: 18009, catId: 10130, type: 7 };
+
+  function stickerEvent(content: Record<string, unknown>, extra: Partial<WeakEvent> = {}): WeakEvent {
+    return { type: "m.sticker", room_id: ROOM, sender: OWNER, event_id: "$stk", content, ...extra } as unknown as WeakEvent;
+  }
+
+  /** sendSticker honouring the onBeforeSend contract (4th argument). */
+  function armingSticker(result: string | null = "m-stk") {
+    return vi.fn(async (_t: unknown, _tt: unknown, _s: unknown, onBeforeSend?: () => void) => {
+      onBeforeSend?.();
+      return result;
+    });
+  }
+
+  function serveBytes(bytes: Buffer, mimetype = "image/webp") {
+    vi.mocked(downloadMatrixMedia).mockReset();
+    vi.mocked(downloadMatrixMedia).mockImplementation(async () => ({ buffer: bytes, mimetype }));
+  }
+
+  beforeEach(useDefaultDownload);
+
+  it("sends a sticker that came from Zalo back as the native Zalo sticker: echo marker, msgId → event, no download", async () => {
+    const { deps, zalo, echo, store } = makeDeps();
+    zalo.sendSticker = armingSticker("m-stk");
+
+    await drained(deps).handle(stickerEvent({ body: "sticker", url: "mxc://beeper.local/s", info: { mimetype: "image/webp" }, "com.zalo.sticker": ZALO_STICKER }));
+
+    expect(zalo.sendSticker).toHaveBeenCalledWith("t1", "user", ZALO_STICKER, expect.any(Function));
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "sticker");
+    expect(echo.settleMedia).toHaveBeenCalledWith("t1", "sticker", 1, ["m-stk"]);
+    expect(store.recordMessage).toHaveBeenCalledWith("m-stk", ROOM, "$stk", "outbound");
+    expect(downloadMatrixMedia).not.toHaveBeenCalled();
+    expect(zalo.sendImage).not.toHaveBeenCalled();
+  });
+
+  it("encrypted room: a Zalo sticker (EncryptedFile under `file`) still goes native — nothing is downloaded", async () => {
+    const { deps, zalo } = makeDeps();
+    zalo.sendSticker = armingSticker();
+    const { info } = encryptAttachment(Buffer.from("sticker-bytes"));
+
+    await drained(deps).handle(stickerEvent({ body: "sticker", file: toEncryptedFile(info, "mxc://beeper.local/enc"), info: { mimetype: "image/webp" }, "com.zalo.sticker": ZALO_STICKER }));
+
+    expect(zalo.sendSticker).toHaveBeenCalledWith("t1", "user", ZALO_STICKER, expect.any(Function));
+    expect(downloadMatrixMedia).not.toHaveBeenCalled();
+  });
+
+  it("sends a Beeper/Messenger sticker as a photo with no caption, armed as an image", async () => {
+    const { deps, zalo, echo, store } = makeDeps();
+    zalo.sendImage = armingSend(["m-img"]);
+
+    await drained(deps).handle(stickerEvent({ body: "😀 grinning", url: "mxc://beeper.local/m", info: { mimetype: "image/png", w: 128, h: 128 } }));
+
+    expect(zalo.sendSticker).not.toHaveBeenCalled();
+    expect(zalo.sendImage).toHaveBeenCalledWith("t1", "user", Buffer.from("fakepng"), "sticker.png", 0, 0, "", expect.any(Function));
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "image");
+    expect(echo.expect).not.toHaveBeenCalled(); // no caption text echo
+    expect(store.recordMessage).toHaveBeenCalledWith("m-img", ROOM, "$stk", "outbound");
+  });
+
+  it("keeps a GIF sticker a GIF (zca-js's gif path)", async () => {
+    const { deps, zalo } = makeDeps();
+    const gif = Buffer.from("GIF89a-animated");
+    serveBytes(gif, "image/gif");
+    zalo.sendImage = armingSend();
+
+    await drained(deps).handle(stickerEvent({ body: "party", url: "mxc://beeper.local/g", info: { mimetype: "image/gif" } }));
+
+    expect(zalo.sendImage).toHaveBeenCalledWith("t1", "user", gif, "sticker.gif", expect.any(Number), expect.any(Number), "", expect.any(Function));
+  });
+
+  it("turns an animated WebP sticker into a still frame", async () => {
+    const { deps, zalo } = makeDeps();
+    serveBytes(Buffer.from(ANIMATED_WEBP.lossyAlpha, "base64"));
+    zalo.sendImage = armingSend();
+
+    await drained(deps).handle(stickerEvent({ body: "wave", url: "mxc://beeper.local/w", info: { mimetype: "image/webp" } }));
+
+    const [, , data, name, w, h] = zalo.sendImage.mock.calls[0]!;
+    expect(name).toBe("sticker.webp");
+    expect(isAnimatedWebp(data as Buffer)).toBe(false);
+    expect([w, h]).toEqual([6, 4]);
+  });
+
+  it("encrypted room: decrypts a foreign sticker before sending it (never the ciphertext)", async () => {
+    const { deps, zalo } = makeDeps();
+    const plain = Buffer.from("plain-sticker-png");
+    const { ciphertext, info } = encryptAttachment(plain);
+    serveBytes(ciphertext, "application/octet-stream");
+    zalo.sendImage = armingSend();
+
+    await drained(deps).handle(stickerEvent({ body: "cat", file: toEncryptedFile(info, "mxc://beeper.local/encst"), info: { mimetype: "image/png" } }));
+
+    const sent = zalo.sendImage.mock.calls[0]?.[2] as Buffer;
+    expect(sent.equals(plain)).toBe(true);
+    expect(zalo.sendImage.mock.calls[0]?.[3]).toBe("sticker.png");
+  });
+
+  it("falls back to the sticker image when the native send fails, disarming the sticker marker", async () => {
+    const { deps, zalo, echo } = makeDeps();
+    zalo.sendSticker = vi.fn(async (_t: unknown, _tt: unknown, _s: unknown, onBeforeSend?: () => void) => {
+      onBeforeSend?.();
+      throw new Error("sticker not found");
+    });
+    zalo.sendImage = armingSend(["m-img"]);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await drained(deps).handle(stickerEvent({ body: "sticker", url: "mxc://beeper.local/s", info: { mimetype: "image/png" }, "com.zalo.sticker": ZALO_STICKER }));
+    warn.mockRestore();
+
+    expect(echo.cancelMedia).toHaveBeenCalledWith("t1", "sticker", 1);
+    expect(zalo.sendImage).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "sticker.png", 0, 0, "", expect.any(Function));
+  });
+
+  it("video stickers take the video path (no ffmpeg here → a file)", async () => {
+    const { deps, zalo } = makeDeps();
+    zalo.sendFile = armingSend();
+
+    await drained(deps).handle(stickerEvent({ body: "🙂", url: "mxc://beeper.local/v", info: { mimetype: "video/webm" } }));
+
+    expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "sticker.webm", "", expect.any(Function));
+  });
+
+  it("loop guards: bridge-posted, non-owner, already-handled and retried stickers never reach Zalo", async () => {
+    const { deps, zalo, store } = makeDeps();
+    const handler = drained(new OutboundHandler(deps));
+    const content = { body: "sticker", url: "mxc://beeper.local/s", info: { mimetype: "image/webp" }, "com.zalo.sticker": ZALO_STICKER };
+
+    // the bridge's own double-puppet post of a phone-sent sticker
+    await handler.handle(stickerEvent({ ...content, [SELF_BRIDGE_MARKER]: true }, { event_id: "$mirror" }));
+    // a contact's sticker (ghost sender)
+    await handler.handle(stickerEvent(content, { event_id: "$ghost", sender: "@zalo_123:beeper.local" }));
+    // an event the bridge posted itself
+    deps.bridgedEventIds.add("$posted");
+    await handler.handle(stickerEvent(content, { event_id: "$posted" }));
+    // already in the message table (handled before a restart)
+    store.hasEventId.mockImplementationOnce(() => true);
+    await handler.handle(stickerEvent(content, { event_id: "$old" }));
+    expect(zalo.sendSticker).not.toHaveBeenCalled();
+
+    // a transaction retry of a real one is sent once
+    await handler.handle(stickerEvent(content, { event_id: "$new" }));
+    await handler.handle(stickerEvent(content, { event_id: "$new" }));
+    expect(zalo.sendSticker).toHaveBeenCalledTimes(1);
+    expect(zalo.sendImage).not.toHaveBeenCalled();
   });
 });

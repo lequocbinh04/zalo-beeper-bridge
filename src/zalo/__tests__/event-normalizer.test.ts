@@ -87,12 +87,12 @@ describe("normalizeZaloMessage", () => {
     expect(m?.content).toMatchObject({ kind: "photo", url: "https://cdn/p.jpg", width: undefined });
   });
 
-  it("normalizes chat.sticker to id+catId", () => {
+  it("normalizes chat.sticker to id+catId+type (what sendSticker needs)", () => {
     const m = normalizeZaloMessage({
       ...dmText,
       data: { ...dmText.data, msgType: "chat.sticker", content: { id: 18009, catId: 10130, type: 7 } },
     });
-    expect(m?.content).toEqual({ kind: "sticker", id: 18009, catId: 10130 });
+    expect(m?.content).toEqual({ kind: "sticker", id: 18009, catId: 10130, type: 7 });
   });
 
   it("marks unknown msgTypes unsupported and marks isSelf", () => {

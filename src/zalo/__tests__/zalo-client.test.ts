@@ -470,3 +470,68 @@ describe("ZaloClient pinned conversations", () => {
     warn.mockRestore();
   });
 });
+
+describe("ZaloClient.sendSticker", () => {
+  function stickerApi(api: API, details: unknown[] = []) {
+    const sendSticker = vi.fn(async () => ({ msgId: 4242 }));
+    const getStickersDetail = vi.fn(async () => details);
+    Object.assign(api, { sendSticker, getStickersDetail });
+    return { sendSticker, getStickersDetail };
+  }
+
+  it("sends {id, cateId, type} natively after the rate-limit wait, onBeforeSend right before the send", async () => {
+    const { client, limiter } = makeClient();
+    const { api } = stubApi();
+    const { sendSticker, getStickersDetail } = stickerApi(api);
+    setApi(client, api);
+    const order: string[] = [];
+    limiter.acquire.mockImplementation(async () => void order.push("acquire"));
+    sendSticker.mockImplementation(async () => {
+      order.push("send");
+      return { msgId: 4242 };
+    });
+
+    const msgId = await client.sendSticker("g1", "group", { id: 18009, catId: 10130, type: 7 }, () => order.push("armed"));
+
+    expect(msgId).toBe("4242");
+    expect(sendSticker).toHaveBeenCalledWith({ id: 18009, cateId: 10130, type: 7 }, "g1", 1); // ThreadType.Group
+    expect(order).toEqual(["acquire", "armed", "send"]);
+    expect(getStickersDetail).not.toHaveBeenCalled();
+  });
+
+  it("looks the type up with getStickersDetail when the sticker came without one (phone-synced history)", async () => {
+    const { client, limiter } = makeClient();
+    const { api } = stubApi();
+    const { sendSticker, getStickersDetail } = stickerApi(api, [{ id: 46, cateId: 10, type: 3 }]);
+    setApi(client, api);
+
+    await client.sendSticker("u1", "user", { id: 46, catId: 10 });
+
+    expect(getStickersDetail).toHaveBeenCalledWith(46);
+    expect(sendSticker).toHaveBeenCalledWith({ id: 46, cateId: 10, type: 3 }, "u1", 0);
+    expect(limiter.acquire).toHaveBeenCalledTimes(2); // lookup + send are both rate-limited
+  });
+
+  it("fails before arming when Zalo knows no such sticker", async () => {
+    const { client } = makeClient();
+    const { api } = stubApi();
+    const { sendSticker } = stickerApi(api, []);
+    setApi(client, api);
+    const onBeforeSend = vi.fn();
+
+    await expect(client.sendSticker("u1", "user", { id: 46, catId: 10 }, onBeforeSend)).rejects.toThrow(/no details for sticker 46/);
+    expect(onBeforeSend).not.toHaveBeenCalled();
+    expect(sendSticker).not.toHaveBeenCalled();
+  });
+
+  it("never sends on an api that logged out during the rate-limit wait", async () => {
+    const { client, limiter } = makeClient();
+    const { api } = stubApi();
+    const { sendSticker } = stickerApi(api);
+    setApi(client, api);
+    limiter.acquire.mockImplementation(async () => setApi(client, null));
+
+    await expect(client.sendSticker("u1", "user", { id: 1, catId: 1, type: 7 })).rejects.toThrow("Not logged in");
+    expect(sendSticker).not.toHaveBeenCalled();
+  });
+});
