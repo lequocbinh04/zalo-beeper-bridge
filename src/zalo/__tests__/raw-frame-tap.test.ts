@@ -38,10 +38,12 @@ describe("inspectRawFrame", () => {
   it("stays silent for cmds zca-js handles and logs the rest decoded", async () => {
     const log = vi.fn();
     await inspectRawFrame(frame(501, 0, { data: "{}", encrypt: 0 }), undefined, log);
+    // cmd 551 DMs are handled since zca-js 2.4.0 (2.2.0 dropped them)
+    await inspectRawFrame(frame(551, 0, { data: JSON.stringify({ msgs: [{ msgId: "1" }] }), encrypt: 0 }), undefined, log);
     expect(log).not.toHaveBeenCalled();
 
-    await inspectRawFrame(frame(551, 0, { data: JSON.stringify({ msgs: [{ msgId: "1" }] }), encrypt: 0 }), undefined, log);
-    expect(log).toHaveBeenCalledWith(expect.stringContaining("cmd=551"), JSON.stringify({ msgs: [{ msgId: "1" }] }));
+    await inspectRawFrame(frame(569, 0, { data: JSON.stringify({ edit: { msgId: "1" } }), encrypt: 0 }), undefined, log);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("cmd=569"), JSON.stringify({ edit: { msgId: "1" } }));
   });
 
   it("never throws on garbage", async () => {
