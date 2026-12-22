@@ -107,7 +107,7 @@ bbctl proxy -r registration.yaml          # proxies Beeper <-> the bridge over a
 
 The bridge writes its own diagnostics to stdout; for 24/7 operation under launchd, copy `deploy/launchd/*.plist` to `~/Library/LaunchAgents/` and replace the `REPLACE_WITH_*` placeholders with your absolute Node/repo paths (launchd does not expand `~`). Both plists log into `logs/` inside the repo — the bridge creates that directory on boot, but create it once yourself (`mkdir -p logs`) before the first launchd start, since launchd opens the log files before the process runs. See `docs/deployment-guide.md` and `docs/troubleshooting-runbook.md`.
 
-On a Linux server, use the systemd units in `deploy/systemd/` and `deploy/deploy.sh` instead; `deploy/README-server.md` walks through the bbctl login/register and first start.
+On a Linux server, use the systemd units in `deploy/systemd/` and `deploy/deploy.sh` instead; `deploy/README-server.md` walks through the bbctl login/register and first start, and [`docs/OPERATIONS.md`](docs/OPERATIONS.md) is the operations handbook (feature map, server layout, Beeper/Zalo quirks, secret-handling rules, known gaps).
 
 ### 4. Log in to Zalo
 
@@ -168,6 +168,8 @@ npm test              # vitest
 
 Source lives under `src/` (ESM TypeScript run directly by Node 22+). All `zca-js` runtime usage is confined to `src/zalo/zalo-client.ts` so upstream breakage is contained to one module.
 
+`zca-js` is **vendored** (`vendor/zca-js-2.4.0-fix407-*.tgz`), built from [khang00/zca-js `fix/libzproto-sync-407`](https://github.com/khang00/zca-js/tree/fix/libzproto-sync-407), which fixes Zalo's new `libzproto` for "sync messages from phone" ([RFS-ADRENO/zca-js#407](https://github.com/RFS-ADRENO/zca-js/issues/407)). How to rebuild it: [`docs/OPERATIONS.md`](docs/OPERATIONS.md#2-the-vendored-zca-js).
+
 ## Security & privacy
 
 - Zalo session credentials are stored **AES-256-GCM encrypted** at rest (`src/zalo/credential-store.ts`), with the key in a sibling `0600` file. Never commit `zalo-creds.*`, `config.yaml`, `registration.yaml`, or `bridge.db` — they are gitignored.
@@ -176,7 +178,7 @@ Source lives under `src/` (ESM TypeScript run directly by Node 22+). All `zca-js
 
 ## Acknowledgements
 
-- [zca-js](https://github.com/RFS-ADRENO/zca-js) — the unofficial Zalo Web API this bridge is built on
+- [zca-js](https://github.com/RFS-ADRENO/zca-js) — the unofficial Zalo Web API this bridge is built on (vendored with a libzproto fix from [khang00/zca-js](https://github.com/khang00/zca-js))
 - [matrix-appservice-bridge](https://github.com/matrix-org/matrix-appservice-bridge)
 - [Beeper Bridge Manager](https://github.com/beeper/bridge-manager)
 - Patterns studied from the [mautrix](https://github.com/mautrix) bridge family

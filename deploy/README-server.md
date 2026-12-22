@@ -49,13 +49,15 @@ apt-get update && apt-get install -y nodejs ffmpeg rsync
 
 # bbctl (pinned release; check the sha256 from the release's sha256sums.txt)
 V=v0.15.0
-curl -fsSL -o /tmp/bbctl "https://github.com/beeper/bridge-manager/releases/download/$V/bbctl-linux-arm64"
-echo "aea4f129ac1dffd964d1ad8a57bd2d080c969f277666d0aa734b73de7c6f0033  /tmp/bbctl" | sha256sum -c -
+ARCH=$(dpkg --print-architecture)   # arm64 (CAX) or amd64 (CX/CPX)
+curl -fsSL -o /tmp/bbctl "https://github.com/beeper/bridge-manager/releases/download/$V/bbctl-linux-$ARCH"
+# arm64 sha256 for v0.15.0: aea4f129ac1dffd964d1ad8a57bd2d080c969f277666d0aa734b73de7c6f0033
+curl -fsSL "https://github.com/beeper/bridge-manager/releases/download/$V/sha256sums.txt" | grep "bbctl-linux-$ARCH$" | sed "s|bbctl-linux-$ARCH|/tmp/bbctl|" | sha256sum -c -
 install -o root -g root -m 755 /tmp/bbctl /usr/local/bin/bbctl && rm /tmp/bbctl
 bbctl --version
 ```
 
-better-sqlite3 and `@matrix-org/matrix-sdk-crypto-nodejs` use prebuilt linux-arm64
+better-sqlite3 and `@matrix-org/matrix-sdk-crypto-nodejs` use prebuilt linux-arm64/x64
 binaries, so no compiler toolchain is installed. NodeSource packages are **not** in
 unattended-upgrades' default origins. Upgrade Node by hand with
 `apt-get install --only-upgrade nodejs`, then run `deploy/deploy.sh --force-npm` so the
@@ -180,7 +182,7 @@ is missing.
 ## Zalo login
 
 In Beeper, open the chat with `@sh-zalobot:beeper.local`, send `login`, and scan the QR
-code with the Zalo phone app. Other bot commands: `ping`, `status`, `logout`, `sync`.
+code with the Zalo phone app. Other bot commands: `ping`, `status`, `logout`, `sync`, `history [days]` (pull older history from the phone; confirm on the phone), `stickers` (list/import Zalo sticker packs). See `docs/OPERATIONS.md` for what each does and the quirks behind them.
 
 ## Day-to-day
 

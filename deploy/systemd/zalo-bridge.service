@@ -15,7 +15,7 @@
 
 [Unit]
 Description=Zalo to Beeper Matrix bridge (appservice)
-Documentation=https://github.com/b1nhm1nh/zalo-beeper-bridge
+Documentation=https://github.com/khang00/zalo-beeper-bridge
 Wants=network-online.target zalo-bridge-proxy.service
 After=network-online.target zalo-bridge-proxy.service
 # Not configured yet -> skip quietly instead of crash-looping (see deploy/README-server.md)
