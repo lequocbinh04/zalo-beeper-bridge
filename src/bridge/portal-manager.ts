@@ -29,6 +29,8 @@ export interface PortalManagerOptions {
    * (matrix/room-features.ts). Omitted: no room features are published.
    */
   roomFeatures?: (threadType: ZaloThreadType) => RoomFeatures;
+  /** Called once a new portal exists (the sticker space adds it as a child). Must not throw. */
+  onPortalCreated?: (portal: PortalRow) => void;
 }
 
 /**
@@ -280,6 +282,7 @@ export class PortalManager {
     const brandIntent = ctx.threadType === "user" ? this.puppets.intentFor(ctx.senderId) : this.bridge.getIntent();
     await tagPortalNetwork(brandIntent, row.room_id, row.thread_id, row.name ?? this.branding.name, row.thread_type, this.branding, botMxid);
     await this.ensureOwnerJoined(row.room_id);
+    this.options.onPortalCreated?.(row);
     return row;
   }
 

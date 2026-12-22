@@ -11,6 +11,7 @@ import { PortalManager } from "./bridge/portal-manager.ts";
 import { PresenceHandler } from "./bridge/presence-handler.ts";
 import { assertGhostNamespace, PuppetRegistry } from "./bridge/puppet-registry.ts";
 import { RecallHandler } from "./bridge/recall-handler.ts";
+import { importedStickerLookup, runStickerCommand, StickerPackManager } from "./bridge/sticker-packs.ts";
 import { SyncManager } from "./bridge/sync-manager.ts";
 import { Transcoder } from "./bridge/transcode.ts";
 import { createBridge, startBridge } from "./matrix/appservice.ts";
@@ -93,6 +94,8 @@ const bridge = await createBridge(
       }
       return;
     }
+    // The owner's "Uninstall" of an imported sticker pack (state in the sticker space)
+    if (stickerPacks.handleSpaceEvent(event)) return;
     await handleBotEvent(ctx, event);
   },
   async (event) => {
@@ -147,6 +150,20 @@ const branding = {
   stateKey: `${config.matrix.domain}/${bridgeAppId}`,
 };
 
+// Imported Zalo sticker packs (`stickers` command, docs/sticker-packs.md)
+const stickerPacks = new StickerPackManager({
+  bridge,
+  store,
+  zalo,
+  ownerUserId: config.matrix.owner,
+  branding,
+  serverName: config.matrix.domain,
+  mediaMaxBytes: config.bridge.mediaMaxBytes,
+  addPortalsToSpace: config.stickers.addPortalsToSpace,
+  maxStickersPerPack: config.stickers.maxStickersPerPack,
+});
+ctx.runStickers = (args, report) => runStickerCommand(stickerPacks, args, report);
+
 // Shared between in/out handlers: event_ids the bridge posted as the owner (own
 // phone messages) + events already sent outbound — prevents re-sending / loops.
 const bridgedEventIds = new Set<string>();
@@ -170,6 +187,10 @@ const portals = new PortalManager(bridge, store, puppets, config.matrix.owner, b
   // com.beeper.room_features: what Beeper's composer offers (stickers, GIFs, voice, reactions…)
   roomFeatures: (threadType) =>
     buildRoomFeatures(threadType, { mediaMaxBytes: config.bridge.mediaMaxBytes, zaloMaxFileBytes: zalo.maxShareFileBytes }),
+  // New portals join the sticker space (once one exists) so imported packs show there too
+  onPortalCreated: (portal) => {
+    void stickerPacks.addPortalToSpace(portal.room_id).catch((err) => console.warn("adding portal to the sticker space failed:", err));
+  },
 });
 const inbound = new InboundHandler({
   bridge,
@@ -200,6 +221,7 @@ const outbound = new OutboundHandler({
   bridgedEventIds,
   ghostPrefix: puppets.ghostPrefix,
   transcoder,
+  importedStickers: importedStickerLookup(store),
 });
 const recalls = new RecallHandler({
   bridge,
@@ -333,6 +355,8 @@ void portals
   .then(() => portals.refreshRoomFeatures())
   .catch((err) => console.warn("room features refresh failed:", err));
 void portals.joinOwnerToExistingPortals().catch((err) => console.warn("owner portal join sweep failed:", err));
+// Sticker space (if one was created): owner joined, every portal a child
+void stickerPacks.resume().catch((err) => console.warn("sticker space resume failed:", err));
 
 // Silent cookie re-login at startup; QR (via 'login' command) when absent/expired
 if (await zalo.loginFromSavedCredentials()) {

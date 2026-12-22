@@ -74,6 +74,15 @@ const configSchema = z.object({
     // directory (like bridge.dbPath). Holds secrets — keep it with bridge.db.
     storePath: z.string().min(1).default("bridge-crypto"),
   }).default({ enabled: false, storePath: "bridge-crypto" }),
+  // Zalo sticker packs imported with the `stickers` bot command (docs/sticker-packs.md).
+  // They live in a "Zalo stickers" space; portals become its children so the packs show
+  // in every Zalo chat's sticker picker. Off: packs show only in Settings → Stickers (and
+  // in chats once "Use in all chats" is ticked there).
+  stickers: z.object({
+    addPortalsToSpace: z.boolean().default(true),
+    // Safety cap on stickers taken from one Zalo pack
+    maxStickersPerPack: z.number().int().positive().max(500).default(200),
+  }).default({ addPortalsToSpace: true, maxStickersPerPack: 200 }),
 });
 
 export type BridgeConfig = z.infer<typeof configSchema>;

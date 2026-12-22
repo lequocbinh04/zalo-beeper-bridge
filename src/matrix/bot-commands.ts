@@ -20,6 +20,9 @@ export interface BotCommandContext {
   /** History synced from the phone (`history [days]`, undefined = default); progress
    * goes to `report`, the result is the final summary. */
   runHistory?: (days: number | undefined, report: (text: string) => Promise<void>) => Promise<string>;
+  /** `stickers …` (bridge/sticker-packs.ts runStickerCommand): progress to `report`,
+   * the result is the final reply. */
+  runStickers?: (args: string[], report: (text: string) => Promise<void>) => Promise<string>;
   /** E2EE on: the login QR goes up as an encrypted attachment when the management
    * room is encrypted (BridgeCrypto.isRoomEncrypted). Unset = E2EE off. */
   isRoomEncrypted?: RoomEncryptionCheck;
@@ -219,13 +222,24 @@ async function runCommand(ctx: BotCommandContext, botUserId: string, roomId: str
       await intent.sendText(roomId, summary);
       return;
     }
+    case "stickers": {
+      if (!ctx.runStickers || !ctx.zalo.isLoggedIn) {
+        await intent.sendText(roomId, "Sticker packs unavailable — log in to Zalo first.");
+        return;
+      }
+      const reply = await ctx.runStickers(args, async (text) => {
+        await intent.sendText(roomId, text);
+      });
+      await intent.sendText(roomId, reply);
+      return;
+    }
   }
 }
 
-const COMMANDS = new Set(["ping", "login", "logout", "status", "sync", "history"]);
+const COMMANDS = new Set(["ping", "login", "logout", "status", "sync", "history", "stickers"]);
 /** Commands that take arguments (`history 30`); all others must match exactly. */
-const COMMANDS_WITH_ARGS = new Set(["history"]);
-const HELP = "sh-zalo bridge bot ready. Commands: ping | login | logout | status | sync | history [days]";
+const COMMANDS_WITH_ARGS = new Set(["history", "stickers"]);
+const HELP = "sh-zalo bridge bot ready. Commands: ping | login | logout | status | sync | history [days] | stickers";
 
 /**
  * Handles bot-directed events. Returns true when the event was consumed. Commands

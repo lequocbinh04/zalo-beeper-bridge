@@ -51,6 +51,15 @@ e2ee:
   # encrypts it at rest; otherwise a random key is kept in <storePath>/store.key (0600).
   storePath: bridge-crypto
 
+stickers:
+  # Zalo sticker packs imported with the `stickers` bot command live in a "Zalo stickers"
+  # space (see docs/sticker-packs.md). true: portals are added to that space so the packs
+  # show in every Zalo chat's sticker picker. false: they show only in Beeper's
+  # Settings → Stickers, and in chats once "Use in all chats" is ticked there.
+  addPortalsToSpace: true
+  # Safety cap on stickers taken from one Zalo pack
+  maxStickersPerPack: 200
+
 backfill:
   # History backfill (connect replay + the `sync` command); messages keep their real
   # Zalo timestamps. Group history uses Zalo's cloud-message API (max 200).

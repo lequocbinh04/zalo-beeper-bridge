@@ -105,6 +105,26 @@ describe("PortalManager", () => {
     expect(createRoom).not.toHaveBeenCalled();
   });
 
+  it("reports each NEW portal once through onPortalCreated (sticker space hook)", async () => {
+    store.insertPortal({ thread_id: "t9", thread_type: "user", room_id: "!existing:x", name: "Bob" });
+    const { bridge } = mockBridge();
+    const onPortalCreated = vi.fn();
+    const portals = new PortalManager(
+      bridge,
+      store,
+      new PuppetRegistry(bridge, store, "beeper.local"),
+      OWNER,
+      { name: "Zalo", logoPath: "assets/zalo-logo.png", networkId: "zalo", stateKey: "beeper.local/sh-zalo" },
+      { onPortalCreated },
+    );
+    await portals.getOrCreatePortal({ threadId: "t9", threadType: "user", senderId: "u9" });
+    expect(onPortalCreated).not.toHaveBeenCalled();
+    const created = await portals.getOrCreatePortal({ threadId: "g1", threadType: "group", senderId: "u1" });
+    await portals.getOrCreatePortal({ threadId: "g1", threadType: "group", senderId: "u1" });
+    expect(onPortalCreated).toHaveBeenCalledTimes(1);
+    expect(onPortalCreated).toHaveBeenCalledWith(created);
+  });
+
   it("invites the ghost via bot when direct join fails (group first-speak)", async () => {
     const { bridge, intent } = mockBridge();
     intent.join.mockRejectedValueOnce(new Error("not invited"));

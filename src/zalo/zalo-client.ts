@@ -9,6 +9,14 @@ import { hasUnverifiedShape, normalizeZaloMessage } from "./event-normalizer.ts"
 import { ListenerManager } from "./listener-manager.ts";
 import { inspectRawFrame } from "./raw-frame-tap.ts";
 import { RateLimiter } from "./rate-limiter.ts";
+import {
+  parseCategoryStickers,
+  parseOwnStickerCategoryIds,
+  parseSearchStickerCategoryIds,
+  parseStickerCategoryInfo,
+  type ZaloPackSticker,
+  type ZaloStickerCategory,
+} from "./sticker-catalog.ts";
 import { convertSyncedConversation, emptyStats, type ConvertedConversation, type SyncConversionStats } from "./sync-history.ts";
 import type {
   RawZaloMessage,
@@ -128,6 +136,9 @@ export interface ZaloClientOptions {
 // down or the event is lost, the send would hang forever; cap it. Kept below the
 // echo suppressor's MEDIA_INFLIGHT_TTL_MS so a slow success can't outlive its marker.
 const DEFAULT_UPLOAD_TIMEOUT_MS = 180_000;
+
+/** Name the `sticker/personalized/list` call is registered under via zca-js `custom`. */
+const PERSONALIZED_STICKERS_API = "zaloBridgePersonalizedStickerList";
 
 /** Narrow view of zca-js upload results: only the URL fields the send APIs consume.
  * Videos/files get `fileUrl` (from file_done); images get normal/hd/thumb urls. */
@@ -489,6 +500,52 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
       console.warn(`getStickersDetail(${stickerId}) failed:`, (err as Error).message);
       return null;
     }
+  }
+
+  /**
+   * Category ids of the account's own sticker packs ("My stickers"), from
+   * `sticker/personalized/list`. zca-js 2.4.0 has no wrapper for it, so it is
+   * registered once per session through zca-js's `custom` API. Throws when Zalo fails.
+   */
+  async getOwnStickerCategoryIds(): Promise<number[]> {
+    const api = this.api;
+    if (!api) throw new Error("Not logged in");
+    const extended = api as unknown as Record<string, unknown>;
+    if (typeof extended[PERSONALIZED_STICKERS_API] !== "function") {
+      // `custom` defines a non-configurable property: register only once per api object
+      api.custom<unknown>(PERSONALIZED_STICKERS_API, async ({ ctx, utils }) => {
+        const base = ctx.zpwServiceMap?.sticker?.[0];
+        if (!base) throw new Error("Zalo sticker service unavailable");
+        const serviceURL = utils.makeURL(`${base}/api/message/sticker/personalized/list`);
+        const params = utils.encodeAES(JSON.stringify({ imei: ctx.imei }));
+        if (!params) throw new Error("Failed to encrypt params");
+        const response = await utils.request(utils.makeURL(serviceURL, { params }), { method: "GET" });
+        return utils.resolve(response);
+      });
+    }
+    const call = extended[PERSONALIZED_STICKERS_API] as (props?: unknown) => Promise<unknown>;
+    return parseOwnStickerCategoryIds(await call());
+  }
+
+  /** A sticker pack's name and icon (getStickerCategoryInfo); null when Zalo has no such pack. */
+  async getStickerCategory(catId: number): Promise<ZaloStickerCategory | null> {
+    const api = this.api;
+    if (!api) throw new Error("Not logged in");
+    return parseStickerCategoryInfo(await api.getStickerCategoryInfo(catId), catId);
+  }
+
+  /** The stickers of one pack (getStickerCategoryDetail). */
+  async getStickerCategoryStickers(catId: number): Promise<ZaloPackSticker[]> {
+    const api = this.api;
+    if (!api) throw new Error("Not logged in");
+    return parseCategoryStickers(await api.getStickerCategoryDetail(catId), catId);
+  }
+
+  /** Pack ids of the stickers matching a keyword (searchSticker), for finding a pack to import. */
+  async searchStickerCategoryIds(keyword: string): Promise<number[]> {
+    const api = this.api;
+    if (!api) throw new Error("Not logged in");
+    return parseSearchStickerCategoryIds(await api.searchSticker(keyword, 50));
   }
 
   /** Conversations the user pinned in Zalo (sync targets), prefix stripped and typed. */

@@ -13,7 +13,8 @@ import type { EchoMediaKind, EchoSuppressor } from "./echo-suppressor.ts";
 import { downloadMatrixMedia } from "./media-handler.ts";
 import { decryptAttachment, mediaSource, type EncryptedFile } from "../matrix/e2ee/attachments.ts";
 import { mentionsFromUserIds, parseOutboundMentions } from "./mentions.ts";
-import { isAnimatedWebp, parseZaloStickerRef, webpFirstFrame } from "./sticker.ts";
+import { isAnimatedWebp, webpFirstFrame } from "./sticker.ts";
+import { resolveOutboundSticker, type ImportedStickerLookup } from "./sticker-packs.ts";
 import type { MappingStore, PortalRow } from "./mapping-store.ts";
 import { extForMime, isZaloPlayableMp4, Transcoder } from "./transcode.ts";
 import { ZCA_UPLOAD_CALLBACK_TTL_MS, ZaloUploadTimeoutError } from "../zalo/errors.ts";
@@ -117,6 +118,8 @@ export interface OutboundHandlerDeps {
   ghostPrefix: string;
   /** ffmpeg wrapper for voice/video conversion (defaults to PATH binaries). */
   transcoder?: Transcoder;
+  /** Stickers from imported Zalo packs (sticker-packs.ts), so they go out natively. */
+  importedStickers?: ImportedStickerLookup;
 }
 
 export class OutboundHandler {
@@ -206,15 +209,16 @@ export class OutboundHandler {
 
   /**
    * m.sticker → Zalo. A sticker the bridge brought in from Zalo carries its Zalo
-   * identity (ZALO_STICKER_KEY) and goes back as the real Zalo sticker. Any other
-   * sticker (Beeper, Messenger, Telegram) goes out as a photo, via the media path:
-   * same download, decryption in encrypted rooms, echo markers and msgId records.
-   * A sticker sent as a reply goes without the quote (sendSticker takes none).
+   * identity (ZALO_STICKER_KEY), and one picked from an imported Zalo pack carries it
+   * in its info or maps back by mxc (resolveOutboundSticker): both go out as the real
+   * Zalo sticker. Any other sticker (Beeper, Messenger, Telegram) goes out as a photo,
+   * via the media path: same download, decryption in encrypted rooms, echo markers and
+   * msgId records. A sticker sent as a reply goes without the quote (sendSticker takes none).
    */
   private async handleSticker(event: WeakEvent, portal: PortalRow): Promise<void> {
     const content = (event.content ?? {}) as Record<string, unknown>;
     const source = mediaSource(content);
-    const native = parseZaloStickerRef(content);
+    const native = resolveOutboundSticker(content, this.deps.importedStickers);
     if (native) {
       const error = await this.sendNativeSticker(event, portal, native);
       if (!error) return;

@@ -15,7 +15,8 @@ A self-hosted [Matrix](https://matrix.org/) application service that bridges a p
 | Files | ✅ | ✅ |
 | GIFs | ✅ | ✅ (native animated Zalo GIF) |
 | Links / shared cards, contact cards, locations | ✅ | — |
-| Stickers | ✅ (native `m.sticker`) | ✅ (native Zalo sticker when it came from Zalo; other stickers are sent as an image) |
+| Stickers | ✅ (native `m.sticker`) | ✅ (native Zalo sticker when it came from Zalo or from an imported Zalo pack; other stickers are sent as an image) |
+| Zalo sticker packs in Beeper | ✅ (`stickers import`: Settings → Stickers + the sticker picker) | n/a |
 | Reactions | ✅ | ✅ |
 | Replies / quotes | ✅ | ✅ |
 | Message recall | ✅ (redacts the bridged message) | ✅ |
@@ -30,6 +31,8 @@ Plus: ghost users with real names + avatars, portal rooms auto-created on first 
 **Media** conversion uses `ffmpeg`/`ffprobe` (paths under `media:` in `config.yaml`). Without them, voice notes and videos fall back to plain file sends. Conversions are capped in duration, output size and concurrency.
 
 **History** keeps each message's real Zalo timestamp. When hungryserv advertises `com.beeper.batch_sending`, older history is inserted before existing messages via Beeper's batch-send API; otherwise messages are sent with `?ts=`. Catch-up history (messages that arrived while the bridge was down) notifies normally; history older than `backfill.unreadHoursThreshold`, your own messages, and `sync` backfill land silently as read. Zalo has no per-DM history API, so DM backfill pages through recent messages across all DMs (bounded by `backfill.dm*`); group backfill uses Zalo's cloud-message API, which may only return messages from after this login.
+
+**Sticker packs** ([`docs/sticker-packs.md`](docs/sticker-packs.md)): Beeper's Settings → Stickers "+" menu only lists official networks, so Zalo isn't there. Send `stickers` to the bot to list your Zalo packs, then `stickers import <pack id>` (or `stickers import all`). The packs go into a "Zalo stickers" space the bridge creates (Beeper doesn't show spaces as chats), appear under Settings → Stickers as installed, and show in the sticker picker of every Zalo chat. "Use in all chats" there makes them available everywhere, and "Uninstall" removes them. A sticker sent from one of these packs arrives in Zalo as the real Zalo sticker.
 
 **Encryption** (off by default, see [`docs/e2ee-design.md`](docs/e2ee-design.md)): the bridge bot gets its own crypto device, new portals are created encrypted, and messages, media and backfilled history are encrypted before they reach Beeper's servers. Anything that cannot be encrypted fails instead of being sent in plaintext.
 
@@ -130,6 +133,10 @@ Send these to the bridge bot in its management chat (owner only):
 | `status` | login state, listener state, uptime |
 | `sync` | pre-create portals for pinned conversations + top groups and backfill recent group and DM history (silently, with original timestamps) |
 | `history [days]` | pull older DM and group history from your phone (Zalo's "Sync messages from phone"; confirm on the phone). Default 14 days, max 90 |
+| `stickers` | list your Zalo sticker packs (id, name, whether it's already in Beeper) |
+| `stickers import <id> [<id>…]` / `stickers import all` | add Zalo sticker packs to Beeper (run again to refresh a pack) |
+| `stickers remove <id>` | take an imported pack out of Beeper |
+| `stickers search <word>` | find packs whose stickers match a keyword (to import packs you don't own yet) |
 
 ## Architecture
 

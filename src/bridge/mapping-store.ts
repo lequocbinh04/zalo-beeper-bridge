@@ -58,6 +58,7 @@ export class MappingStore {
     this.migrate();
     this.migrateRecallAndHistory();
     this.migrateRoomFeatures();
+    this.migrateStickerPacks();
   }
 
   /** Conversation metadata (who talks to whom, rooms) is sensitive — SQLite
@@ -126,6 +127,43 @@ export class MappingStore {
       CREATE TABLE IF NOT EXISTS portal_room_features (
         room_id     TEXT PRIMARY KEY,
         features_id TEXT NOT NULL
+      );
+    `);
+  }
+
+  /**
+   * Imported Zalo sticker packs (bridge/sticker-packs.ts), idempotent like the above:
+   *  - bridge_kv: single values, e.g. the sticker space room id;
+   *  - sticker_pack: packs published into the space, with the state keys they use;
+   *  - sticker_image: every uploaded pack sticker (mxc → Zalo identity, for outbound);
+   *  - sticker_space_child: portals already added to the space.
+   */
+  private migrateStickerPacks(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS bridge_kv (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sticker_pack (
+        cat_id        INTEGER PRIMARY KEY,
+        name          TEXT,
+        state_keys    TEXT NOT NULL,
+        sticker_count INTEGER NOT NULL,
+        imported_at   INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sticker_image (
+        sticker_id INTEGER PRIMARY KEY,
+        cat_id     INTEGER NOT NULL,
+        type       INTEGER,
+        mxc_url    TEXT NOT NULL,
+        mimetype   TEXT NOT NULL,
+        size       INTEGER NOT NULL,
+        width      INTEGER,
+        height     INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS sticker_image_mxc_idx ON sticker_image (mxc_url);
+      CREATE TABLE IF NOT EXISTS sticker_space_child (
+        room_id TEXT PRIMARY KEY
       );
     `);
   }
@@ -391,7 +429,129 @@ export class MappingStore {
     this.db.prepare("INSERT OR REPLACE INTO portal_room_features (room_id, features_id) VALUES (?, ?)").run(roomId, featuresId);
   }
 
+  getBridgeValue(key: string): string | null {
+    const row = this.db.prepare("SELECT value FROM bridge_kv WHERE key = ?").get(key) as { value: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  setBridgeValue(key: string, value: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO bridge_kv (key, value) VALUES (?, ?)").run(key, value);
+  }
+
+  getStickerPack(catId: number): StickerPackRow | null {
+    const row = this.db.prepare("SELECT cat_id, name, state_keys, sticker_count FROM sticker_pack WHERE cat_id = ?").get(catId) as
+      | RawStickerPackRow
+      | undefined;
+    return row ? toStickerPackRow(row) : null;
+  }
+
+  getStickerPacks(): StickerPackRow[] {
+    const rows = this.db.prepare("SELECT cat_id, name, state_keys, sticker_count FROM sticker_pack ORDER BY imported_at").all() as RawStickerPackRow[];
+    return rows.map(toStickerPackRow);
+  }
+
+  upsertStickerPack(pack: StickerPackRow): void {
+    this.db
+      .prepare("INSERT OR REPLACE INTO sticker_pack (cat_id, name, state_keys, sticker_count, imported_at) VALUES (?, ?, ?, ?, ?)")
+      .run(pack.catId, pack.name, JSON.stringify(pack.stateKeys), pack.stickerCount, Date.now());
+  }
+
+  deleteStickerPack(catId: number): void {
+    this.db.prepare("DELETE FROM sticker_pack WHERE cat_id = ?").run(catId);
+  }
+
+  getStickerImage(stickerId: number): StickerImageRow | null {
+    const row = this.db.prepare(`${STICKER_IMAGE_SELECT} WHERE sticker_id = ?`).get(stickerId) as RawStickerImageRow | undefined;
+    return row ? toStickerImageRow(row) : null;
+  }
+
+  getStickerImageByMxc(mxcUrl: string): StickerImageRow | null {
+    const row = this.db.prepare(`${STICKER_IMAGE_SELECT} WHERE mxc_url = ? LIMIT 1`).get(mxcUrl) as RawStickerImageRow | undefined;
+    return row ? toStickerImageRow(row) : null;
+  }
+
+  upsertStickerImage(image: StickerImageRow): void {
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO sticker_image (sticker_id, cat_id, type, mxc_url, mimetype, size, width, height) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(image.stickerId, image.catId, image.type ?? null, image.mxcUrl, image.mimetype, image.size, image.width ?? null, image.height ?? null);
+  }
+
+  isStickerSpaceChild(roomId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM sticker_space_child WHERE room_id = ?").get(roomId) !== undefined;
+  }
+
+  markStickerSpaceChild(roomId: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO sticker_space_child (room_id) VALUES (?)").run(roomId);
+  }
+
   close(): void {
     this.db.close();
   }
+}
+
+/** A Zalo sticker pack published into the sticker space. */
+export interface StickerPackRow {
+  catId: number;
+  name: string | null;
+  /** m.room.image_pack state keys the pack occupies (more than one when split) */
+  stateKeys: string[];
+  stickerCount: number;
+}
+
+/** An uploaded pack sticker: its mxc and the Zalo identity sendSticker needs. */
+export interface StickerImageRow {
+  stickerId: number;
+  catId: number;
+  type?: number;
+  mxcUrl: string;
+  mimetype: string;
+  size: number;
+  width?: number;
+  height?: number;
+}
+
+interface RawStickerPackRow {
+  cat_id: number;
+  name: string | null;
+  state_keys: string;
+  sticker_count: number;
+}
+
+interface RawStickerImageRow {
+  sticker_id: number;
+  cat_id: number;
+  type: number | null;
+  mxc_url: string;
+  mimetype: string;
+  size: number;
+  width: number | null;
+  height: number | null;
+}
+
+const STICKER_IMAGE_SELECT = "SELECT sticker_id, cat_id, type, mxc_url, mimetype, size, width, height FROM sticker_image";
+
+function toStickerPackRow(row: RawStickerPackRow): StickerPackRow {
+  let stateKeys: string[] = [];
+  try {
+    const parsed: unknown = JSON.parse(row.state_keys);
+    if (Array.isArray(parsed)) stateKeys = parsed.filter((k): k is string => typeof k === "string");
+  } catch {
+    // a corrupt row keeps an empty key list; re-importing the pack rewrites it
+  }
+  return { catId: row.cat_id, name: row.name, stateKeys, stickerCount: row.sticker_count };
+}
+
+function toStickerImageRow(row: RawStickerImageRow): StickerImageRow {
+  return {
+    stickerId: row.sticker_id,
+    catId: row.cat_id,
+    ...(row.type !== null ? { type: row.type } : {}),
+    mxcUrl: row.mxc_url,
+    mimetype: row.mimetype,
+    size: row.size,
+    ...(row.width !== null ? { width: row.width } : {}),
+    ...(row.height !== null ? { height: row.height } : {}),
+  };
 }
