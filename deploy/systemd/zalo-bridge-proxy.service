@@ -1,0 +1,70 @@
+# bbctl proxy: holds the outbound websocket to Beeper (hungryserv) and forwards
+# appservice transactions to the bridge on 127.0.0.1:29350. No inbound ports.
+#
+# Installed to /etc/systemd/system/ by deploy/deploy.sh. Layout:
+#   /opt/zalo-bridge/app    code (rsync target, read-only at runtime)
+#   /opt/zalo-bridge/data   state, cwd and $HOME of the service user (0700):
+#                           registration.yaml, config.yaml, bridge.db, Zalo creds,
+#                           bbctl login at .config/bbctl/config.json
+#
+# PartOf: stopping/restarting zalo-bridge.service stops/restarts this proxy too, so
+# the proxy never keeps Beeper's websocket open for a bridge that isn't running.
+# Started BEFORE the bridge (see After= in zalo-bridge.service): the proxy resets the
+# bridge state to UNCONFIGURED when it connects, and the bridge re-asserts RUNNING.
+
+[Unit]
+Description=Beeper websocket proxy for the Zalo bridge (bbctl proxy)
+Documentation=https://github.com/beeper/bridge-manager
+Wants=network-online.target
+After=network-online.target
+PartOf=zalo-bridge.service
+# Not configured yet -> skip quietly instead of crash-looping (see deploy/README-server.md)
+ConditionPathExists=/opt/zalo-bridge/data/registration.yaml
+ConditionPathExists=/opt/zalo-bridge/data/.config/bbctl/config.json
+
+[Service]
+Type=simple
+User=zalobridge
+Group=zalobridge
+WorkingDirectory=/opt/zalo-bridge/data
+# bbctl reads its Beeper login from $HOME/.config/bbctl/config.json
+Environment=HOME=/opt/zalo-bridge/data
+Environment=BBCTL_COLOR=never
+Environment=NO_COLOR=1
+ExecStart=/usr/local/bin/bbctl proxy -r registration.yaml
+Restart=always
+RestartSec=10
+TimeoutStopSec=15
+UMask=0077
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=zalo-bridge-proxy
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/zalo-bridge/data
+PrivateTmp=yes
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
