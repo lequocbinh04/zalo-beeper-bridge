@@ -3,7 +3,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { SyncManager, type SyncManagerDeps } from "../sync-manager.ts";
 import type { ZaloMessage } from "../../zalo/types.ts";
-import type { PinnedThread } from "../../zalo/zalo-client.ts";
+import type { HistorySyncResult, PinnedThread } from "../../zalo/zalo-client.ts";
+import type { ConvertedConversation } from "../../zalo/sync-history.ts";
 
 const NOW = Date.now();
 const HOUR = 3600_000;
@@ -12,7 +13,17 @@ function msg(msgId: string, timestamp: number, threadId = "peer1"): ZaloMessage 
   return { msgId, threadId, threadType: "user", senderId: threadId, timestamp, isSelf: false, content: { kind: "text", text: msgId } };
 }
 
-function setup(opts: { known?: string[]; oldest?: number | null; batch?: boolean; pages?: Array<ZaloMessage[] | null>; limits?: SyncManagerDeps["limits"]; pinned?: PinnedThread[]; groups?: string[] | null } = {}) {
+function setup(opts: {
+  known?: string[];
+  oldest?: number | null;
+  batch?: boolean;
+  pages?: Array<ZaloMessage[] | null>;
+  limits?: SyncManagerDeps["limits"];
+  pinned?: PinnedThread[];
+  groups?: string[] | null;
+  synced?: HistorySyncResult | Error;
+  existingPortals?: string[];
+} = {}) {
   const handled: ZaloMessage[] = [];
   const pages = [...(opts.pages ?? [])];
   const zalo = {
@@ -22,14 +33,30 @@ function setup(opts: { known?: string[]; oldest?: number | null; batch?: boolean
     getGroupName: vi.fn(async () => "G"),
     getGroupHistory: vi.fn(async () => [msg("g-1", NOW - 2 * HOUR, "g1"), msg("g-2", NOW - HOUR, "g1")]),
     requestOldMessagesPage: vi.fn(async (_type: string, _lastId: string | null, _timeoutMs?: number) => (pages.length ? pages.shift()! : [])),
+    syncHistory: vi.fn(async (o: { fromMs: number; onProgress?: (p: unknown) => void }): Promise<HistorySyncResult> => {
+      o.onProgress?.({ type: "device", status: "waiting-confirm" });
+      o.onProgress?.({ type: "device", status: "waiting-confirm" }); // repeated status is announced once
+      o.onProgress?.({ type: "device", status: "confirmed" });
+      o.onProgress?.({ type: "conversations", total: 2 });
+      o.onProgress?.({ type: "messages", conversations: 2, totalConversations: 2, messages: 3 });
+      if (opts.synced instanceof Error) throw opts.synced;
+      return opts.synced ?? { conversations: [], stats: { conversations: 0, messages: 0, recalls: 0, unsupported: 0, unresolved: 0, dropped: 0 }, phoneErrors: 0 };
+    }),
   };
+  const drained: string[] = [];
   const deps: SyncManagerDeps = {
     zalo: zalo as unknown as SyncManagerDeps["zalo"],
     portals: { getOrCreatePortal: vi.fn(async () => ({ room_id: "!r:x", thread_id: "t", thread_type: "group", name: null })) } as unknown as SyncManagerDeps["portals"],
-    inbound: { handle: vi.fn((m: ZaloMessage) => handled.push(m)) },
+    inbound: {
+      handle: vi.fn((m: ZaloMessage) => handled.push(m)),
+      enqueue: vi.fn(async (threadId: string) => {
+        drained.push(threadId);
+      }),
+    },
     store: {
       hasMessage: (id: string) => (opts.known ?? []).includes(id),
-      getPortalByThread: () => ({ room_id: "!r:x", thread_id: "t", thread_type: "user", name: null }),
+      getPortalByThread: (threadId: string) =>
+        opts.existingPortals === undefined || opts.existingPortals.includes(threadId) ? { room_id: "!r:x", thread_id: threadId, thread_type: "user", name: null } : undefined,
       getOldestBridgedTs: () => opts.oldest ?? null,
     },
     supportsBatchSend: async () => opts.batch ?? true,
@@ -37,7 +64,7 @@ function setup(opts: { known?: string[]; oldest?: number | null; batch?: boolean
     limits: opts.limits,
     paceMs: 0,
   };
-  return { sync: new SyncManager(deps), handled, zalo, portals: deps.portals as unknown as { getOrCreatePortal: ReturnType<typeof vi.fn> }, notePending: deps.notePending as ReturnType<typeof vi.fn> };
+  return { sync: new SyncManager(deps), handled, drained, zalo, portals: deps.portals as unknown as { getOrCreatePortal: ReturnType<typeof vi.fn> }, notePending: deps.notePending as ReturnType<typeof vi.fn> };
 }
 
 describe("SyncManager.dispatchHistory", () => {
@@ -163,5 +190,88 @@ describe("SyncManager.run — targets", () => {
     expect(portals.getOrCreatePortal).toHaveBeenCalledTimes(1);
     expect(portals.getOrCreatePortal).toHaveBeenCalledWith(expect.objectContaining({ threadId: "555", threadType: "group" }));
     expect(summary).toContain("could not fetch the group list");
+  });
+});
+
+describe("SyncManager.runHistory (sync from phone)", () => {
+  const conversation = (threadId: string, threadType: "user" | "group", ids: string[]): ConvertedConversation => ({
+    threadId,
+    threadType,
+    lastTs: NOW,
+    messages: ids.map((id, i) => ({ ...msg(id, NOW - (ids.length - i) * HOUR, threadId), threadType, historical: true })),
+    recalls: [],
+  });
+  const result = (conversations: ConvertedConversation[], over: Partial<HistorySyncResult> = {}): HistorySyncResult => ({
+    conversations,
+    stats: { conversations: conversations.length, messages: conversations.reduce((n, c) => n + c.messages.length, 0), recalls: 1, unsupported: 0, unresolved: 0, dropped: 0 },
+    phoneErrors: 0,
+    ...over,
+  });
+
+  it("posts confirm/progress updates, creates missing portals, dispatches quietly, waits for delivery, then summarises", async () => {
+    const posts: string[] = [];
+    const { sync, zalo, portals, handled, drained, notePending } = setup({
+      existingPortals: ["peer1"],
+      known: ["d-1"],
+      synced: result([conversation("peer1", "user", ["d-1", "d-2"]), conversation("g9", "group", ["g9-1"]), conversation("empty", "user", [])]),
+    });
+    const summary = await sync.runHistory({ days: 30, report: async (t) => void posts.push(t) });
+
+    const fromMs = (zalo.syncHistory.mock.calls[0]![0] as { fromMs: number }).fromMs;
+    expect(Math.round((NOW - fromMs) / (24 * HOUR))).toBe(30);
+    expect(posts[0]).toMatch(/last 30 days.*confirm the sync request from "Beeper bridge"/i);
+    expect(posts.filter((p) => p.startsWith("Confirm the sync on your phone"))).toHaveLength(1);
+    expect(posts.some((p) => p.includes("Confirmed on the phone"))).toBe(true);
+    expect(posts.some((p) => p.includes("2 conversations in that period"))).toBe(true);
+    expect(posts.some((p) => p.includes("Received 3 messages (2/2 conversations)"))).toBe(true);
+
+    // only the group lacked a portal; the empty conversation is ignored
+    expect(portals.getOrCreatePortal).toHaveBeenCalledTimes(1);
+    expect(portals.getOrCreatePortal).toHaveBeenCalledWith(expect.objectContaining({ threadId: "g9", threadType: "group" }));
+    expect(handled.map((m) => m.msgId)).toEqual(["d-2", "g9-1"]); // d-1 already bridged
+    expect(notePending.mock.calls.every((c) => (c[1] as { quiet: boolean }).quiet)).toBe(true);
+    expect(drained).toEqual(["peer1", "g9"]);
+    expect(summary).toContain("Bridged 2 new messages into 2 conversations (1 were already bridged)");
+    expect(summary).toContain("1 recalled");
+  });
+
+  it("defaults to the configured days and clamps to the maximum", async () => {
+    const posts: string[] = [];
+    const { sync, zalo } = setup({ limits: { historyDefaultDays: 14, historyMaxDays: 90 } });
+    await sync.runHistory({ report: async (t) => void posts.push(t) });
+    await sync.runHistory({ days: 365, report: async (t) => void posts.push(t) });
+    const days = zalo.syncHistory.mock.calls.map((c) => Math.round((NOW - (c[0] as { fromMs: number }).fromMs) / (24 * HOUR)));
+    expect(days).toEqual([14, 90]);
+    expect(posts.some((p) => p.startsWith("Capped at 90 days."))).toBe(true);
+  });
+
+  it("only bridges the most recent conversations up to the cap", async () => {
+    const { sync, handled } = setup({
+      limits: { historyMaxConversations: 1 },
+      synced: result([conversation("peer1", "user", ["a"]), conversation("peer2", "user", ["b"])]),
+    });
+    const summary = await sync.runHistory({ report: async () => {} });
+    expect(handled.map((m) => m.threadId)).toEqual(["peer1"]);
+    expect(summary).toContain("Only the 1 most recent conversations were bridged");
+  });
+
+  it("explains a failed sync instead of throwing, and nothing is dispatched", async () => {
+    const { sync, handled } = setup({ synced: Object.assign(new Error("The sync request was rejected on the phone"), { code: 6 }) });
+    const summary = await sync.runHistory({ report: async () => {} });
+    expect(summary).toMatch(/rejected on your phone/);
+    expect(handled).toHaveLength(0);
+  });
+
+  it("refuses to overlap with a running sync", async () => {
+    const { sync } = setup();
+    const first = sync.run();
+    expect(await sync.runHistory({ report: async () => {} })).toMatch(/already running/);
+    await first;
+  });
+
+  it("'sync' points to 'history' when it found nothing", async () => {
+    const { sync, zalo } = setup({ limits: { dmMaxMessages: 0 } });
+    zalo.getGroupHistory.mockResolvedValue([]);
+    expect(await sync.run()).toContain("send 'history'");
   });
 });

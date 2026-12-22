@@ -229,3 +229,62 @@ describe("getGroupHistory (zca-js getCloudMessage)", () => {
     ]);
   });
 });
+
+describe("syncHistory (zca-js syncMessages — sync from phone)", () => {
+  function withSync(response: unknown | Error) {
+    const ctx = setup();
+    const syncMessages = vi.fn(async (opts: { onProgress?: (p: unknown) => void }) => {
+      opts.onProgress?.({ type: "device_status", status: 3 }); // SyncDeviceStatus.WaitingConfirm
+      opts.onProgress?.({ type: "device_status", status: 4 }); // Confirmed
+      opts.onProgress?.({ type: "conversations", total: 1 });
+      if (response instanceof Error) throw response;
+      return response;
+    });
+    (ctx.api as unknown as Record<string, unknown>).syncMessages = syncMessages;
+    return { ...ctx, syncMessages };
+  }
+
+  it("asks the phone as a recognisable device, maps progress, converts and emits recalls", async () => {
+    const { client, syncMessages, limiter, recalls } = withSync({
+      conversations: [
+        {
+          threadId: "peer1",
+          type: 0,
+          lastTs: 3,
+          lastMsgId: "3",
+          lastCliMsgId: "3",
+          respondedByMe: true,
+          partition: "oneone/X",
+          messages: [
+            { msgId: "1", cliMsgId: "11", uidFrom: "selfuid", ts: 1, msgType: 0, status: 3, content: "mine" },
+            { msgId: "2", cliMsgId: "12", uidFrom: "peer1", ts: 2, msgType: 36, status: 4, content: "" },
+          ],
+        },
+      ],
+      errors: [{ partition: "group/Y", code: -1 }],
+    });
+    const progress: unknown[] = [];
+    const res = await client.syncHistory({ fromMs: 123, onProgress: (p) => progress.push(p) });
+
+    expect(limiter.acquire).toHaveBeenCalled();
+    expect(syncMessages).toHaveBeenCalledWith(expect.objectContaining({ from: 123, deviceName: "Beeper bridge" }));
+    expect(progress).toEqual([
+      { type: "device", status: "waiting-confirm" },
+      { type: "device", status: "confirmed" },
+      { type: "conversations", total: 1 },
+    ]);
+    expect(res.conversations[0]!.messages.map((m) => [m.msgId, m.isSelf, m.historical])).toEqual([["1", true, true]]);
+    expect(recalls).toEqual([expect.objectContaining({ msgId: "2", threadId: "peer1", historical: true })]);
+    expect(res.phoneErrors).toBe(1);
+    expect(res.stats).toMatchObject({ conversations: 1, messages: 1, recalls: 1 });
+  });
+
+  it("refuses without a connected listener and passes zca-js failures through", async () => {
+    const { client, syncMessages } = withSync(Object.assign(new Error("The sync request was rejected on the phone"), { code: 6 }));
+    await expect(client.syncHistory({ fromMs: 1 })).rejects.toMatchObject({ code: 6 });
+
+    client.stopListening();
+    await expect(client.syncHistory({ fromMs: 1 })).rejects.toThrow("Listener is not connected");
+    expect(syncMessages).toHaveBeenCalledTimes(1);
+  });
+});

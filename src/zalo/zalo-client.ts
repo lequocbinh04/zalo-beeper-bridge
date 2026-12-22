@@ -1,7 +1,7 @@
 // Facade over zca-js: the ONLY module allowed to import zca-js runtime classes.
 // Contains login lifecycle, listener resilience, normalization, and rate-limited sends.
 import { EventEmitter } from "node:events";
-import { Zalo, LoginQRCallbackEventType, ThreadType, type API } from "zca-js";
+import { Zalo, LoginQRCallbackEventType, SyncDeviceStatus, ThreadType, type API, type SyncProgress } from "zca-js";
 import { emojiToZalo } from "./reaction-map.ts";
 import { loadCredentials, saveCredentials, clearCredentials } from "./credential-store.ts";
 import { ZaloUploadTimeoutError } from "./errors.ts";
@@ -9,6 +9,7 @@ import { hasUnverifiedShape, normalizeZaloMessage } from "./event-normalizer.ts"
 import { ListenerManager } from "./listener-manager.ts";
 import { inspectRawFrame } from "./raw-frame-tap.ts";
 import { RateLimiter } from "./rate-limiter.ts";
+import { convertSyncedConversation, emptyStats, type ConvertedConversation, type SyncConversionStats } from "./sync-history.ts";
 import type { RawZaloMessage, ZaloMention, ZaloMessage, ZaloQuotePayload, ZaloReactionEvent, ZaloSeenEvent, ZaloThreadType, ZaloTypingEvent } from "./types.ts";
 
 /** A message was recalled (unsent) in Zalo — from any participant, any device. */
@@ -158,6 +159,39 @@ interface ZaloClientEvents {
 }
 
 export type ListenerState = "stopped" | "connected" | "reconnecting" | "dead";
+
+/** Shown on the phone's confirmation prompt — the user must recognise what they approve. */
+export const SYNC_DEVICE_NAME = "Beeper bridge";
+
+export type HistorySyncProgress =
+  | { type: "device"; status: "waiting-confirm" | "waking-phone" | "confirmed" | "active" }
+  | { type: "conversations"; total: number }
+  | { type: "messages"; conversations: number; totalConversations: number; messages: number };
+
+export interface HistorySyncResult {
+  /** newest conversation first (zca-js order); messages oldest-first, marked historical */
+  conversations: ConvertedConversation[];
+  stats: SyncConversionStats;
+  /** pieces the phone failed to send (the rest is still usable) */
+  phoneErrors: number;
+}
+
+function mapSyncProgress(progress: SyncProgress): HistorySyncProgress | null {
+  if (progress.type !== "device_status") return progress;
+  switch (progress.status) {
+    case SyncDeviceStatus.WaitingConfirm:
+      return { type: "device", status: "waiting-confirm" };
+    case SyncDeviceStatus.Idle:
+      return { type: "device", status: "waking-phone" };
+    case SyncDeviceStatus.Confirmed:
+    case SyncDeviceStatus.BypassConfirmed:
+      return { type: "device", status: "confirmed" };
+    case SyncDeviceStatus.Active:
+      return { type: "device", status: "active" };
+    default:
+      return null; // refusals reject the sync itself (describeSyncFailure)
+  }
+}
 
 export class ZaloClient extends EventEmitter<ZaloClientEvents> {
   private api: API | null = null;
@@ -540,6 +574,42 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
         done(null);
       }
     });
+  }
+
+  /**
+   * Real history: Zalo Web's "Sync messages from phone" (zca-js syncMessages). The
+   * phone uploads conversations + messages newer than `fromMs` once the user confirms
+   * the request (from SYNC_DEVICE_NAME) in the Zalo app. Needs the listener connected:
+   * the whole exchange runs over its websocket. Recalled rows are emitted as historical
+   * "recall" events (tombstones keep them from ever being posted); the rest comes back
+   * normalized and marked historical. Throws zca-js errors as-is — see
+   * describeSyncFailure for the user-facing explanation of each.
+   */
+  async syncHistory(opts: { fromMs: number; onProgress?: (progress: HistorySyncProgress) => void; confirmTimeoutMs?: number }): Promise<HistorySyncResult> {
+    if (!this.api) throw new Error("Not logged in to Zalo");
+    if (this.listenerState !== "connected") throw new Error("Listener is not connected");
+    await this.rateLimiter.acquire();
+    const api = this.api; // re-read AFTER the wait — logout mid-wait must not use a dead api
+    if (!api || this.listenerState !== "connected") throw new Error("Listener is not connected");
+    const res = await api.syncMessages({
+      from: opts.fromMs,
+      deviceName: SYNC_DEVICE_NAME,
+      confirmTimeout: opts.confirmTimeoutMs,
+      onProgress: (progress) => {
+        const mapped = mapSyncProgress(progress);
+        if (mapped) opts.onProgress?.(mapped);
+      },
+    });
+    const ownId = api.getOwnId();
+    const stats = emptyStats();
+    const conversations: ConvertedConversation[] = [];
+    for (const synced of res.conversations) {
+      const converted = convertSyncedConversation(synced, ownId, stats, this.opts.debugLog);
+      if (!converted) continue;
+      for (const recall of converted.recalls) this.emitRecall(recall);
+      conversations.push(converted);
+    }
+    return { conversations, stats, phoneErrors: res.errors.length };
   }
 
   /** Group display name via zca-js getGroupInfo; null when unavailable. */
