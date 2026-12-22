@@ -13,6 +13,36 @@ export interface PortalRow {
 
 export type MessageDirection = "inbound" | "outbound";
 
+export interface RecallTarget {
+  zaloMsgId: string;
+  /** null when the message was never posted to Matrix (tombstone / no-event outbound) */
+  eventId: string | null;
+  roomId: string;
+  senderId: string | null;
+  direction: MessageDirection;
+  recalled: boolean;
+}
+
+interface RecallRow {
+  zalo_msg_id: string;
+  event_id: string | null;
+  room_id: string;
+  sender_id: string | null;
+  direction: MessageDirection;
+  recalled: number;
+}
+
+function toRecallTarget(row: RecallRow): RecallTarget {
+  return {
+    zaloMsgId: row.zalo_msg_id,
+    eventId: row.event_id,
+    roomId: row.room_id,
+    senderId: row.sender_id,
+    direction: row.direction,
+    recalled: row.recalled === 1,
+  };
+}
+
 const SCHEMA_VERSION = 5;
 
 export class MappingStore {
@@ -26,6 +56,7 @@ export class MappingStore {
     this.restrictPerms(`${dbPath}-wal`);
     this.restrictPerms(`${dbPath}-shm`);
     this.migrate();
+    this.migrateRecallAndHistory();
   }
 
   /** Conversation metadata (who talks to whom, rooms) is sensitive — SQLite
@@ -56,6 +87,31 @@ export class MappingStore {
         this.db.exec("ALTER TABLE message ADD COLUMN msg_type TEXT");
       }
       this.db.pragma(`user_version = ${SCHEMA_VERSION}`);
+    })();
+  }
+
+  /**
+   * Recall + history-backfill schema. Idempotent and keyed on what actually exists
+   * (not user_version), so it composes with other numbered migrations whichever
+   * order branches merge in, and re-running it after a crash is harmless.
+   *  - message.recalled: the bridged Matrix event is gone (Zalo recall mirrored, or
+   *    the owner redacted it in Beeper) — makes both recall directions idempotent.
+   *  - message_zalo_ts: real Zalo send time of historical messages (message.ts is
+   *    record time, which for a backfilled message is "now", not when it was sent).
+   */
+  private migrateRecallAndHistory(): void {
+    this.db.transaction(() => {
+      const columns = this.db.prepare("PRAGMA table_info(message)").all() as Array<{ name: string }>;
+      if (!columns.some((c) => c.name === "recalled")) {
+        this.db.exec("ALTER TABLE message ADD COLUMN recalled INTEGER NOT NULL DEFAULT 0");
+      }
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS message_zalo_ts (
+          zalo_msg_id TEXT PRIMARY KEY,
+          zalo_ts     INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS message_room_idx ON message (room_id);
+      `);
     })();
   }
 
@@ -236,6 +292,81 @@ export class MappingStore {
 
   hasMessage(zaloMsgId: string): boolean {
     return this.db.prepare("SELECT 1 FROM message WHERE zalo_msg_id = ?").get(zaloMsgId) !== undefined;
+  }
+
+  /** Everything a Zalo recall needs to redact the bridged event as the right user. */
+  getRecallTarget(zaloMsgId: string): RecallTarget | null {
+    const row = this.db
+      .prepare("SELECT zalo_msg_id, event_id, room_id, sender_id, direction, recalled FROM message WHERE zalo_msg_id = ?")
+      .get(zaloMsgId) as RecallRow | undefined;
+    return row ? toRecallTarget(row) : null;
+  }
+
+  /** Fallback lookup when a recall's msgId is unknown but its cliMsgId is (scoped to one room). */
+  getRecallTargetByCliMsgId(cliMsgId: string, roomId: string): RecallTarget | null {
+    const row = this.db
+      .prepare("SELECT zalo_msg_id, event_id, room_id, sender_id, direction, recalled FROM message WHERE cli_msg_id = ? AND room_id = ?")
+      .get(cliMsgId, roomId) as RecallRow | undefined;
+    return row ? toRecallTarget(row) : null;
+  }
+
+  /** Atomic claim: true only for the FIRST caller to mark this message recalled.
+   * Losing the claim means the Matrix event is already gone (or going) — skip. */
+  markRecalled(zaloMsgId: string): boolean {
+    return this.db.prepare("UPDATE message SET recalled = 1 WHERE zalo_msg_id = ? AND recalled = 0").run(zaloMsgId).changes === 1;
+  }
+
+  /** Undo a claim whose redaction failed everywhere, so a later replay can retry. */
+  clearRecalled(zaloMsgId: string): void {
+    this.db.prepare("UPDATE message SET recalled = 0 WHERE zalo_msg_id = ?").run(zaloMsgId);
+  }
+
+  /**
+   * Same claim keyed by the Matrix event (owner redaction arriving from Beeper).
+   * "claimed" = first to mark it, "already" = recalled before (a bridge-made
+   * redaction echoing back, or a redelivery), "unknown" = not a bridged message.
+   */
+  claimRecallByEventId(eventId: string): "claimed" | "already" | "unknown" {
+    const row = this.db.prepare("SELECT zalo_msg_id, recalled FROM message WHERE event_id = ?").get(eventId) as
+      | { zalo_msg_id: string; recalled: number }
+      | undefined;
+    if (!row) return "unknown";
+    return this.markRecalled(row.zalo_msg_id) ? "claimed" : "already";
+  }
+
+  /**
+   * A recall for a message the bridge never posted: remember it as a recalled
+   * tombstone so the original can never be bridged later (connect replay, history
+   * sync) — hasMessage() then dedups it. Returns false when a row already existed.
+   */
+  recordRecallTombstone(zaloMsgId: string, roomId: string, direction: MessageDirection): boolean {
+    return (
+      this.db
+        .prepare("INSERT OR IGNORE INTO message (zalo_msg_id, room_id, event_id, direction, ts, recalled) VALUES (?, ?, NULL, ?, ?, 1)")
+        .run(zaloMsgId, roomId, direction, Date.now()).changes === 1
+    );
+  }
+
+  /** Real Zalo send time of a (historical) message — kept apart from the message row
+   * so it can be written before or after recordMessage runs. */
+  setZaloTimestamp(zaloMsgId: string, zaloTs: number): void {
+    this.db.prepare("INSERT OR REPLACE INTO message_zalo_ts (zalo_msg_id, zalo_ts) VALUES (?, ?)").run(zaloMsgId, zaloTs);
+  }
+
+  /**
+   * Oldest point of the room's bridged timeline: real Zalo time for backfilled
+   * messages, record time otherwise (≈ send time for live traffic). null when the
+   * room has no bridged events. Decides whether history goes before or after it.
+   */
+  getOldestBridgedTs(roomId: string): number | null {
+    const row = this.db
+      .prepare(
+        `SELECT MIN(COALESCE(z.zalo_ts, m.ts)) AS oldest FROM message m
+         LEFT JOIN message_zalo_ts z ON z.zalo_msg_id = m.zalo_msg_id
+         WHERE m.room_id = ? AND m.event_id IS NOT NULL`,
+      )
+      .get(roomId) as { oldest: number | null } | undefined;
+    return row?.oldest ?? null;
   }
 
   close(): void {

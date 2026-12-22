@@ -38,6 +38,9 @@ export interface InboundHandlerDeps {
   bridgedEventIds: Set<string>;
   /** ffmpeg wrapper for voice-note conversion (defaults to PATH binaries). */
   transcoder?: Transcoder;
+  /** Historical messages (connect replay, history sync): wraps the sending intent so
+   * every post keeps the real Zalo timestamp/order (see matrix/historical-send.ts). */
+  wrapHistoricalIntent?: (intent: Intent, msg: ZaloMessage) => Intent;
 }
 
 export class InboundHandler {
@@ -50,14 +53,23 @@ export class InboundHandler {
 
   /** Entry point — serializes per thread, never throws (errors are logged). */
   handle(msg: ZaloMessage): void {
-    const prior = this.threadQueues.get(msg.threadId) ?? Promise.resolve();
+    void this.enqueue(msg.threadId, () => this.process(msg), `inbound ${msg.msgId}`);
+  }
+
+  /**
+   * Runs work in a thread's queue, after everything already queued there — a recall
+   * must never overtake the message it targets. Resolves when done; never rejects.
+   */
+  enqueue(threadId: string, work: () => Promise<void>, label = "task"): Promise<void> {
+    const prior = this.threadQueues.get(threadId) ?? Promise.resolve();
     const next = prior
-      .then(() => this.process(msg))
-      .catch((err) => console.error(`[bridge] inbound ${msg.msgId} failed:`, err instanceof Error ? err.message : err))
+      .then(work)
+      .catch((err) => console.error(`[bridge] ${label} failed:`, err instanceof Error ? err.message : err))
       .finally(() => {
-        if (this.threadQueues.get(msg.threadId) === next) this.threadQueues.delete(msg.threadId);
+        if (this.threadQueues.get(threadId) === next) this.threadQueues.delete(threadId);
       });
-    this.threadQueues.set(msg.threadId, next);
+    this.threadQueues.set(threadId, next);
+    return next;
   }
 
   private async process(msg: ZaloMessage): Promise<void> {
@@ -107,7 +119,10 @@ export class InboundHandler {
       resolveGroupName: this.deps.resolveGroupName,
     });
 
-    const intent = msg.isSelf ? this.intentForSelf() : await this.intentForSender(msg, portal.room_id);
+    const liveIntent = msg.isSelf ? this.intentForSelf() : await this.intentForSender(msg, portal.room_id);
+    // History keeps its real Zalo time and order (and stays silent) instead of posting
+    // as "now": the wrapper re-routes sendMessage/sendEvent, so no case below changes.
+    const intent = msg.historical && this.deps.wrapHistoricalIntent ? this.deps.wrapHistoricalIntent(liveIntent, msg) : liveIntent;
 
     // Extra content fields merged into every post. For our own (double-puppeted)
     // messages this marks them so OutboundHandler never loops them back to Zalo.
