@@ -1,0 +1,69 @@
+# Zalo <-> Beeper appservice (node src/index.ts), listening on 127.0.0.1:29350.
+#
+# Installed to /etc/systemd/system/ by deploy/deploy.sh. Layout:
+#   /opt/zalo-bridge/app    code + node_modules (rsync target, read-only at runtime)
+#   /opt/zalo-bridge/data   state and cwd (0700): config.yaml, registration.yaml,
+#                           bridge.db*, zalo-creds.session.json, bridge-crypto/ (E2EE).
+#                           Relative paths in config.yaml resolve here; data/assets is a
+#                           symlink to ../app/assets so the default network.logoPath works.
+#   /etc/zalo-bridge/bridge.env  root:root 0600, secrets (ZALO_CREDS_PASSPHRASE, ...)
+#
+# Wants= pulls in the proxy; After= starts the proxy first (its websocket connect resets
+# the bridge state to UNCONFIGURED, the bridge then asserts RUNNING). A proxy crash or
+# restart does NOT restart the bridge: the bridge detects the gap and re-asserts state.
+# Single listener: never run a second copy (e.g. the macOS launchd agents) at the same time.
+
+[Unit]
+Description=Zalo to Beeper Matrix bridge (appservice)
+Documentation=https://github.com/b1nhm1nh/zalo-beeper-bridge
+Wants=network-online.target zalo-bridge-proxy.service
+After=network-online.target zalo-bridge-proxy.service
+# Not configured yet -> skip quietly instead of crash-looping (see deploy/README-server.md)
+ConditionPathExists=/opt/zalo-bridge/data/config.yaml
+ConditionPathExists=/opt/zalo-bridge/data/registration.yaml
+
+[Service]
+Type=simple
+User=zalobridge
+Group=zalobridge
+WorkingDirectory=/opt/zalo-bridge/data
+Environment=HOME=/opt/zalo-bridge/data
+Environment=NODE_ENV=production
+EnvironmentFile=/etc/zalo-bridge/bridge.env
+ExecStart=/usr/bin/node /opt/zalo-bridge/app/src/index.ts
+Restart=always
+RestartSec=10
+# The bridge force-exits 5s after SIGTERM; leave headroom before SIGKILL
+TimeoutStopSec=20
+UMask=0077
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=zalo-bridge
+
+# Hardening (no MemoryDenyWriteExecute: V8's JIT needs W+X pages)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/zalo-bridge/data
+PrivateTmp=yes
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
