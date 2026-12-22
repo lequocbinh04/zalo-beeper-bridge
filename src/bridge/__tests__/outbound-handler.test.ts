@@ -7,6 +7,7 @@ import type { WeakEvent } from "matrix-appservice-bridge";
 import { OutboundHandler, type OutboundHandlerDeps } from "../outbound-handler.ts";
 import type { PortalRow } from "../mapping-store.ts";
 import { downloadMatrixMedia } from "../media-handler.ts";
+import { encryptAttachment, toEncryptedFile } from "../../matrix/e2ee/attachments.ts";
 
 vi.mock("../media-handler.ts", () => ({
   downloadMatrixMedia: vi.fn(async () => ({ buffer: Buffer.from("fakepng"), mimetype: "image/png" })),
@@ -412,5 +413,126 @@ describe("OutboundHandler video", () => {
     );
     expect(zalo.sendVideo).not.toHaveBeenCalled();
     expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "clip.mp4", "", expect.any(Function));
+  });
+});
+
+describe("OutboundHandler media from encrypted rooms (EncryptedFile under `file`)", () => {
+  beforeEach(() => {
+    vi.mocked(downloadMatrixMedia).mockReset();
+  });
+
+  /** Encrypts `plain` like a Beeper client would; the "media repo" serves the ciphertext. */
+  function encryptedUpload(plain: Buffer, mxc: string) {
+    const { ciphertext, info } = encryptAttachment(plain);
+    return { ciphertext, file: toEncryptedFile(info, mxc) };
+  }
+
+  function serve(objects: Record<string, Buffer>) {
+    vi.mocked(downloadMatrixMedia).mockImplementation(async (_hs, _tok, mxc) => {
+      const buffer = objects[mxc];
+      if (!buffer) throw new Error(`unexpected download ${mxc}`);
+      return { buffer, mimetype: "application/octet-stream" };
+    });
+  }
+
+  function captureNotices(deps: OutboundHandlerDeps) {
+    const sendMessage = vi.fn(async (_room: string, _content: Record<string, unknown>) => ({ event_id: "$notice" }));
+    (deps as unknown as { bridge: unknown }).bridge = { getIntent: () => ({ sendMessage }) };
+    return sendMessage;
+  }
+
+  it("decrypts an image before sending it to Zalo (never forwards ciphertext)", async () => {
+    const { deps, zalo } = makeDeps();
+    const plain = Buffer.from("real-photo-bytes");
+    const up = encryptedUpload(plain, "mxc://beeper.local/encimg");
+    serve({ "mxc://beeper.local/encimg": up.ciphertext });
+    zalo.sendImage = armingSend(["m-img"]);
+
+    await new OutboundHandler(deps).handle(ownerEvent({ msgtype: "m.image", body: "IMG.jpg", file: up.file, info: { mimetype: "image/jpeg" } }));
+
+    expect(vi.mocked(downloadMatrixMedia).mock.calls[0]?.[2]).toBe("mxc://beeper.local/encimg");
+    const sent = zalo.sendImage.mock.calls[0]?.[2] as Buffer;
+    expect(sent.equals(plain)).toBe(true);
+    expect(sent.equals(up.ciphertext)).toBe(false);
+  });
+
+  it("takes the mimetype from the event, not the octet-stream download (file routing)", async () => {
+    const { deps, zalo } = makeDeps();
+    const plain = Buffer.from("%PDF-1.7");
+    const up = encryptedUpload(plain, "mxc://beeper.local/encpdf");
+    serve({ "mxc://beeper.local/encpdf": up.ciphertext });
+    zalo.sendFile = armingSend();
+
+    await new OutboundHandler(deps).handle(ownerEvent({ msgtype: "m.file", body: "contract", file: up.file, info: { mimetype: "application/pdf" } }));
+
+    expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", plain, "contract.pdf", "", expect.any(Function));
+  });
+
+  it("refuses a download whose hash does not match (tampered media repo): nothing reaches Zalo", async () => {
+    const { deps, zalo, echo } = makeDeps();
+    const notices = captureNotices(deps);
+    const up = encryptedUpload(Buffer.from("real-photo-bytes"), "mxc://beeper.local/tampered");
+    const tampered = Buffer.from(up.ciphertext);
+    tampered[0] = (tampered[0] ?? 0) ^ 0xff;
+    serve({ "mxc://beeper.local/tampered": tampered });
+
+    await new OutboundHandler(deps).handle(ownerEvent({ msgtype: "m.image", body: "x.jpg", file: up.file, info: { mimetype: "image/jpeg" } }));
+
+    expect(zalo.sendImage).not.toHaveBeenCalled();
+    expect(echo.expectMedia).not.toHaveBeenCalled();
+    expect(notices.mock.calls[0]?.[1]?.body).toMatch(/hash mismatch/);
+  });
+
+  it("decrypts a voice note before transcoding it", async () => {
+    const { deps, zalo, transcoder } = makeDeps();
+    const ogg = Buffer.from("OggS-opus");
+    const up = encryptedUpload(ogg, "mxc://beeper.local/encvoice");
+    serve({ "mxc://beeper.local/encvoice": up.ciphertext });
+    transcoder.toM4aAac.mockResolvedValueOnce(Buffer.from("m4a"));
+    zalo.sendVoice = armingSend();
+
+    await new OutboundHandler(deps).handle(
+      ownerEvent({ msgtype: "m.audio", body: "Voice message", file: up.file, info: { mimetype: "audio/ogg" }, "org.matrix.msc3245.voice": {} }),
+    );
+
+    expect(transcoder.toM4aAac).toHaveBeenCalledWith(ogg, "ogg");
+  });
+
+  it("decrypts the video and its thumbnail_file", async () => {
+    const { deps, zalo, transcoder } = makeDeps();
+    const video = Buffer.from("h264-video");
+    const thumb = Buffer.from("thumb-jpeg");
+    const v = encryptedUpload(video, "mxc://beeper.local/encv");
+    const t = encryptedUpload(thumb, "mxc://beeper.local/enct");
+    serve({ "mxc://beeper.local/encv": v.ciphertext, "mxc://beeper.local/enct": t.ciphertext });
+    transcoder.probe.mockResolvedValueOnce({ formatName: "mov,mp4,m4a,3gp,3g2,mj2", videoCodec: "h264", audioCodec: "aac", durationMs: 1000, width: 2, height: 2 });
+    zalo.sendVideo = armingSend();
+
+    await new OutboundHandler(deps).handle(
+      ownerEvent({ msgtype: "m.video", body: "clip.mp4", file: v.file, info: { mimetype: "video/mp4", thumbnail_file: t.file, thumbnail_info: { mimetype: "image/jpeg" } } }),
+    );
+
+    expect(vi.mocked(downloadMatrixMedia).mock.calls.map((c) => c[2])).toEqual(["mxc://beeper.local/encv", "mxc://beeper.local/enct"]);
+    expect(transcoder.extractThumbnail).not.toHaveBeenCalled();
+    expect(zalo.sendVideo).toHaveBeenCalledWith("t1", "user", expect.objectContaining({ video, thumbnail: thumb, thumbnailFilename: "thumb.jpg" }), expect.any(Function));
+  });
+
+  it("falls back to an ffmpeg frame when the encrypted thumbnail fails its hash check", async () => {
+    const { deps, zalo, transcoder } = makeDeps();
+    const video = Buffer.from("h264-video");
+    const v = encryptedUpload(video, "mxc://beeper.local/encv");
+    const t = encryptedUpload(Buffer.from("thumb-jpeg"), "mxc://beeper.local/enct");
+    serve({ "mxc://beeper.local/encv": v.ciphertext, "mxc://beeper.local/enct": Buffer.from("garbage") });
+    transcoder.probe.mockResolvedValueOnce({ formatName: "mov,mp4,m4a,3gp,3g2,mj2", videoCodec: "h264", audioCodec: "aac", durationMs: 1000, width: 2, height: 2 });
+    transcoder.extractThumbnail.mockResolvedValueOnce(Buffer.from("frame"));
+    zalo.sendVideo = armingSend();
+
+    await new OutboundHandler(deps).handle(
+      ownerEvent({ msgtype: "m.video", body: "clip.mp4", file: v.file, info: { mimetype: "video/mp4", thumbnail_file: t.file, thumbnail_info: { mimetype: "image/jpeg" } } }),
+    );
+
+    expect(transcoder.extractThumbnail).toHaveBeenCalledWith(video, "mp4");
+    const sent = zalo.sendVideo.mock.calls[0]?.[2] as { thumbnail: Buffer };
+    expect(sent.thumbnail.toString()).toBe("frame");
   });
 });

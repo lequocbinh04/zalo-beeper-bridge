@@ -20,6 +20,7 @@ import { handleBotEvent, type BotCommandContext } from "./matrix/bot-commands.ts
 import { HistoricalSender, type RawMatrixClient } from "./matrix/historical-send.ts";
 import { BridgeCrypto } from "./matrix/e2ee/bridge-crypto.ts";
 import { installSendEncryption } from "./matrix/e2ee/outgoing.ts";
+import type { RoomEncryptionCheck } from "./matrix/e2ee/room-media.ts";
 import { ensureNetworkIdentity } from "./matrix/network-branding.ts";
 import { ZaloClient } from "./zalo/zalo-client.ts";
 
@@ -67,6 +68,10 @@ const transcoder = new Transcoder({
 const e2ee = config.e2ee.enabled
   ? new BridgeCrypto({ homeserverUrl: config.matrix.homeserverUrl, storePath: config.e2ee.storePath, deviceDisplayName: `${config.network.name} bridge` })
   : null;
+// Uploads (Zalo media, the login QR) into encrypted rooms become encrypted attachments
+// (matrix/e2ee/room-media.ts). Profile media — avatars, the network logo — stays plain.
+const isRoomEncrypted: RoomEncryptionCheck | undefined = e2ee ? (client, roomId) => e2ee.isRoomEncrypted(client, roomId) : undefined;
+ctx.isRoomEncrypted = isRoomEncrypted;
 
 const bridge = await createBridge(
   config,
@@ -145,6 +150,8 @@ const historical = new HistoricalSender({
   getOldestBridgedTs: (roomId) => store.getOldestBridgedTs(roomId),
   recordZaloTs: (msgId, ts) => store.setZaloTimestamp(msgId, ts),
   debugLog,
+  // Raw batch_send / ?ts= requests bypass the sendEvent choke point: encrypt them here
+  encryptor: e2ee ?? undefined,
 });
 const portals = new PortalManager(bridge, store, puppets, config.matrix.owner, branding, { encryption: config.e2ee.enabled });
 const inbound = new InboundHandler({
@@ -161,6 +168,7 @@ const inbound = new InboundHandler({
   bridgedEventIds,
   transcoder,
   wrapHistoricalIntent: (intent, msg) => historical.wrap(intent, msg),
+  isRoomEncrypted,
 });
 
 const outbound = new OutboundHandler({

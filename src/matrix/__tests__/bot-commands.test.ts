@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Mock } from "vitest";
 import type { Bridge, Intent, WeakEvent } from "matrix-appservice-bridge";
 import { handleBotEvent, type BotCommandContext } from "../bot-commands.ts";
+import { decryptAttachment, type EncryptedFile } from "../e2ee/attachments.ts";
 
 const OWNER = "@owner:beeper.local";
 const BOT = "@sh-zalobot:beeper.local";
@@ -123,6 +124,50 @@ describe("login command gating", () => {
 
     await handleBotEvent(ctx, command(DM, "logout"));
     expect(underlyingClient.redactEvent).toHaveBeenCalledWith(DM, "$qr1", "logged out");
+  });
+});
+
+describe("login QR in an encrypted management room (E2EE)", () => {
+  it("uploads the QR as an encrypted attachment and sends `file`, asking with the bot's client", async () => {
+    const { ctx, intent, zalo } = makeCtx([OWNER, BOT]);
+    const isRoomEncrypted = vi.fn(async (_client: unknown, _roomId: string) => true);
+    ctx.isRoomEncrypted = isRoomEncrypted;
+    const botClient = { doRequest: vi.fn() };
+    (intent as unknown as { matrixClient: unknown }).matrixClient = botClient;
+    const png = Buffer.from("qr-png");
+    zalo.loginWithQR = vi.fn(async (deliver: (png: Buffer) => Promise<void>) => deliver(png));
+
+    await handleBotEvent(ctx, command(DM, "login"));
+
+    expect(isRoomEncrypted).toHaveBeenCalledWith(botClient, DM);
+    const [uploaded, opts] = intent.uploadContent.mock.calls[0] as [Buffer, unknown];
+    expect(opts).toEqual({ type: "application/octet-stream" });
+    expect(uploaded.equals(png)).toBe(false);
+    const content = intent.sendMessage.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(content).not.toHaveProperty("url");
+    expect(content).toMatchObject({ msgtype: "m.image", body: "zalo-login-qr.png", info: { mimetype: "image/png", size: png.byteLength } });
+    const file = content.file as EncryptedFile;
+    expect(file.url).toBe("mxc://beeper.local/qr.png");
+    expect(decryptAttachment(uploaded, file).equals(png)).toBe(true);
+  });
+
+  it("posts no QR at all when the room's encryption state can't be read", async () => {
+    const { ctx, intent } = makeCtx([OWNER, BOT]);
+    ctx.isRoomEncrypted = vi.fn(async () => {
+      throw new Error("state unavailable");
+    });
+    await handleBotEvent(ctx, command(DM, "login"));
+    expect(intent.uploadContent).not.toHaveBeenCalled();
+    expect(intent.sendMessage).not.toHaveBeenCalled();
+    expect(intent.sendText).toHaveBeenCalledWith(DM, expect.stringContaining("login failed"));
+  });
+
+  it("keeps the plain upload in an unencrypted management room", async () => {
+    const { ctx, intent } = makeCtx([OWNER, BOT]);
+    ctx.isRoomEncrypted = vi.fn(async () => false);
+    await handleBotEvent(ctx, command(DM, "login"));
+    expect(intent.uploadContent).toHaveBeenCalledWith(Buffer.from("qr-png"), { type: "image/png", name: "zalo-login-qr.png" });
+    expect(intent.sendMessage.mock.calls[0]?.[1]).toMatchObject({ url: "mxc://beeper.local/qr.png" });
   });
 });
 

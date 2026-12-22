@@ -33,6 +33,22 @@ const owner = cfg.matrix.owner;
 const asToken = reg.as_token;
 const txnId = "cli_" + Date.now();
 
+// This CLI has no crypto device (the bridge's store must not be opened twice), so it
+// can only send plaintext — which must never land in an end-to-bridge encrypted room.
+// Fail closed: send only when the room provably has no m.room.encryption state.
+const encryptionState = await fetch(
+  `${hs}/_matrix/client/v3/rooms/${encodeURIComponent(portal.room_id)}/state/m.room.encryption/?user_id=${encodeURIComponent(owner)}`,
+  { headers: { Authorization: `Bearer ${asToken}` } },
+);
+if (encryptionState.ok) {
+  console.error(`Refusing to send: ${portal.name || portal.thread_id} is an encrypted room and this CLI can only send plaintext. Send from Beeper instead.`);
+  process.exit(1);
+}
+if (encryptionState.status !== 404) {
+  console.error(`Not sending: could not check whether the room is encrypted (HTTP ${encryptionState.status}):`, await encryptionState.text());
+  process.exit(1);
+}
+
 const url = `${hs}/_matrix/client/v3/rooms/${encodeURIComponent(portal.room_id)}/send/m.room.message/${txnId}?user_id=${encodeURIComponent(owner)}&access_token=${asToken}`;
 
 const res = await fetch(url, {

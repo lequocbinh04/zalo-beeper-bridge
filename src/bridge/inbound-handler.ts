@@ -19,6 +19,7 @@ import type { MappingStore } from "./mapping-store.ts";
 import type { PortalManager } from "./portal-manager.ts";
 import type { PuppetRegistry } from "./puppet-registry.ts";
 import type { Transcoder } from "./transcode.ts";
+import type { RoomEncryptionCheck } from "../matrix/e2ee/room-media.ts";
 import type { ZaloMessage } from "../zalo/types.ts";
 
 export interface InboundHandlerDeps {
@@ -41,6 +42,9 @@ export interface InboundHandlerDeps {
   /** Historical messages (connect replay, history sync): wraps the sending intent so
    * every post keeps the real Zalo timestamp/order (see matrix/historical-send.ts). */
   wrapHistoricalIntent?: (intent: Intent, msg: ZaloMessage) => Intent;
+  /** E2EE on: is this portal encrypted? Media uploads there become encrypted
+   * attachments (BridgeCrypto.isRoomEncrypted). Unset = E2EE off, plain uploads. */
+  isRoomEncrypted?: RoomEncryptionCheck;
 }
 
 export class InboundHandler {
@@ -154,7 +158,7 @@ export class InboundHandler {
       }
       case "photo": {
         try {
-          const r = await bridgeInboundPhoto(intent, portal.room_id, msg.content, this.deps.mediaMaxBytes, extra);
+          const r = await bridgeInboundPhoto(intent, portal.room_id, msg.content, this.deps.mediaMaxBytes, extra, this.deps.isRoomEncrypted);
           eventId = r.eventId;
         } catch (err) {
           const r = await intent.sendMessage(portal.room_id, {
@@ -170,7 +174,7 @@ export class InboundHandler {
         try {
           const url = await this.deps.resolveStickerUrl(msg.content.id);
           if (!url) throw new Error("sticker image unavailable");
-          const r = await bridgeInboundSticker(intent, portal.room_id, msg.content.id, url, this.deps.mediaMaxBytes, extra);
+          const r = await bridgeInboundSticker(intent, portal.room_id, msg.content.id, url, this.deps.mediaMaxBytes, extra, this.deps.isRoomEncrypted);
           eventId = r.eventId;
         } catch {
           const r = await intent.sendMessage(portal.room_id, { msgtype: "m.notice", body: "[Zalo sticker]", ...extra });
@@ -180,7 +184,7 @@ export class InboundHandler {
       }
       case "video": {
         try {
-          const r = await bridgeInboundVideo(intent, portal.room_id, msg.content, this.deps.mediaMaxBytes, this.deps.transcoder, extra);
+          const r = await bridgeInboundVideo(intent, portal.room_id, msg.content, this.deps.mediaMaxBytes, this.deps.transcoder, extra, this.deps.isRoomEncrypted);
           eventId = r.eventId;
         } catch (err) {
           eventId = await this.postMediaFallback(intent, portal.room_id, "video", msg.content.url, err, extra);
@@ -189,7 +193,7 @@ export class InboundHandler {
       }
       case "voice": {
         try {
-          const r = await bridgeInboundVoice(intent, portal.room_id, msg.content, this.deps.mediaMaxBytes, this.deps.transcoder, extra);
+          const r = await bridgeInboundVoice(intent, portal.room_id, msg.content, this.deps.mediaMaxBytes, this.deps.transcoder, extra, this.deps.isRoomEncrypted);
           eventId = r.eventId;
         } catch (err) {
           eventId = await this.postMediaFallback(intent, portal.room_id, "voice message", msg.content.url, err, extra);
@@ -198,7 +202,7 @@ export class InboundHandler {
       }
       case "file": {
         try {
-          const r = await bridgeInboundFile(intent, portal.room_id, msg.content, this.deps.mediaMaxBytes, extra);
+          const r = await bridgeInboundFile(intent, portal.room_id, msg.content, this.deps.mediaMaxBytes, extra, this.deps.isRoomEncrypted);
           eventId = r.eventId;
         } catch (err) {
           eventId = await this.postMediaFallback(intent, portal.room_id, `file "${msg.content.name}"`, msg.content.url, err, extra);
@@ -207,7 +211,7 @@ export class InboundHandler {
       }
       case "gif": {
         try {
-          const r = await bridgeInboundGif(intent, portal.room_id, msg.content, this.deps.mediaMaxBytes, extra);
+          const r = await bridgeInboundGif(intent, portal.room_id, msg.content, this.deps.mediaMaxBytes, extra, this.deps.isRoomEncrypted);
           eventId = r.eventId;
         } catch (err) {
           eventId = await this.postMediaFallback(intent, portal.room_id, "GIF", msg.content.url, err, extra);

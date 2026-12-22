@@ -22,8 +22,17 @@
 //     (client.go SendMessageEvent → ReqSendEvent.Timestamp; bridgev2 sendLegacyBackfill
 //     uses it when batch sending is unavailable). It keeps origin_server_ts but always
 //     appends, and it cannot suppress notifications.
+//
+// E2EE: both are raw requests, so they bypass the MatrixClient.sendEvent choke point
+// (e2ee/outgoing.ts) and must encrypt themselves. In an encrypted room the content is
+// megolm-encrypted by the bot device first and goes out as m.room.encrypted, exactly
+// like mautrix-go: bridgev2/matrix/connector.go BatchSend runs Crypto.Encrypt on every
+// batch event (type → m.room.encrypted, sender/timestamp untouched) and
+// ASIntent.SendMessage encrypts before the ?ts= send. If encryption fails the send
+// fails: history is never written to an encrypted room in plaintext.
 import { createHash } from "node:crypto";
 import type { Intent } from "matrix-appservice-bridge";
+import type { OutgoingEncryptor, RoomClient } from "./e2ee/outgoing.ts";
 
 export const BATCH_SENDING_FEATURE = "com.beeper.batch_sending";
 
@@ -47,6 +56,9 @@ export interface HistoricalSenderDeps {
   recordZaloTs: (msgId: string, zaloTs: number) => void;
   /** Server part of deterministic event ids (mautrix uses the network's hostname). */
   eventIdServer?: string;
+  /** E2EE on (BridgeCrypto): encrypts history for encrypted rooms; returns null for
+   * plaintext rooms and throws when the room's state is unknown (fail closed). */
+  encryptor?: OutgoingEncryptor;
   debugLog?: (message: string, ...args: unknown[]) => void;
 }
 
@@ -151,22 +163,35 @@ export class HistoricalSender {
     // Same preconditions Intent.sendEvent establishes (both are cached no-ops when already true)
     await intent.ensureRegistered();
     await intent.join(roomId);
+    // Encrypt once, before choosing the route: both routes then carry the same sealed event
+    const sealed = await this.seal(intent, roomId, type, content);
     let eventId: string;
     if (await this.supportsBatchSend()) {
       try {
-        eventId = await this.batchSend(intent.userId, roomId, type, content, msg, part);
+        eventId = await this.batchSend(intent.userId, roomId, sealed.type, sealed.content, msg, part);
       } catch (err) {
         if (!isUnsupportedEndpoint(err)) throw err;
         // Advertised but not routed (proxy/old server): stop trying for this run
         this.batchSupport = { value: false, checkedAt: Date.now(), definitive: true };
         console.warn("[backfill] batch_send endpoint unavailable — falling back to ts-massaged sends");
-        eventId = await this.timestampedSend(intent, roomId, type, content, msg, part);
+        eventId = await this.timestampedSend(intent, roomId, sealed.type, sealed.content, msg, part);
       }
     } else {
-      eventId = await this.timestampedSend(intent, roomId, type, content, msg, part);
+      eventId = await this.timestampedSend(intent, roomId, sealed.type, sealed.content, msg, part);
     }
     this.deps.recordZaloTs(msg.msgId, msg.timestamp);
     return { event_id: eventId };
+  }
+
+  /**
+   * m.room.encrypted content for encrypted rooms (encrypted by the bot device, checked
+   * with the SENDING intent's client like live sends), else the event unchanged.
+   */
+  private async seal(intent: Intent, roomId: string, type: string, content: Record<string, unknown>): Promise<{ type: string; content: Record<string, unknown> }> {
+    const encryptor = this.deps.encryptor;
+    if (!encryptor) return { type, content };
+    const encrypted = await encryptor.encryptForSend(intent.matrixClient as unknown as RoomClient, roomId, type, content);
+    return encrypted ? { type: "m.room.encrypted", content: encrypted } : { type, content };
   }
 
   private async batchSend(
