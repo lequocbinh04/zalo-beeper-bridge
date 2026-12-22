@@ -231,6 +231,13 @@ export class PortalManager {
       ...(features ? roomFeaturesInitialState(features, this.branding.stateKey) : []),
     ];
     const withInitialState = initialState.length ? { initial_state: initialState } : {};
+    // Join the owner at creation, as bridgev2 does on hungryserv: an invite phase makes
+    // Beeper file the portal under Requests even after ensureOwnerJoined accepts it.
+    // Other homeservers ignore these keys, and ensureOwnerJoined below covers them.
+    const ownerJoinedAtCreation = {
+      "com.beeper.auto_join_invites": true,
+      "com.beeper.initial_members": [this.ownerUserId],
+    };
     if (ctx.threadType === "user") {
       // DM portal: created BY the ghost so Beeper renders it as a direct chat
       const ghostIntent = await this.puppets.ensurePuppet(ctx.senderId, ctx.senderName);
@@ -241,6 +248,7 @@ export class PortalManager {
           is_direct: true,
           preset: "trusted_private_chat",
           name: ctx.senderName,
+          ...ownerJoinedAtCreation,
           ...withInitialState,
         },
       });
@@ -260,6 +268,7 @@ export class PortalManager {
           invite: [this.ownerUserId],
           preset: "private_chat",
           name: groupName,
+          ...ownerJoinedAtCreation,
           ...withInitialState,
         },
       });
