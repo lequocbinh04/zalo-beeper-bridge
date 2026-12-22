@@ -53,9 +53,28 @@ function recallFromUndo(u: RawUndo | null | undefined): ZaloRecallEvent | null {
 }
 
 /** zca-js routes live undos by this marker (listen.js hasOwn(content, "deleteMsg")); history
- * (old_messages, getGroupChatHistory) does not, so they would otherwise look like messages. */
+ * (old_messages, getCloudMessage) does not, so they would otherwise look like messages. */
 function isUndoContent(content: unknown): boolean {
   return typeof content === "object" && content !== null && Object.hasOwn(content, "deleteMsg");
+}
+
+// zca-js 2.4.0 decodes live DMs from BOTH ws cmd 501 and cmd 551 (2.2.0 dropped 551).
+// Nothing says Zalo never sends one message on both, so live messages/undos are
+// deduped by key here; the bridge's store-level msgId dedup stays as the backstop.
+const RECENT_LIVE_KEYS_CAP = 2_000;
+
+// Group history comes from Zalo's cloud message service (zca-js getCloudMessage):
+// Zalo removed /api/group/history, so getGroupChatHistory now always 404s.
+/** getCloudMessage page size (zca-js hard-codes count: 50). */
+const CLOUD_PAGE_SIZE = 50;
+/** getCloudMessage error code -69 "Stop retry": nothing more to load for this group. */
+const CLOUD_STOP_RETRY = -69;
+
+/** zca-js GroupMessage sets isSelf only for uidFrom "0" (the websocket convention). If the
+ * cloud history service reports the account's real uid instead, that is still our own. */
+function markOwnHistory(raw: RawZaloMessage, ownId: string): RawZaloMessage {
+  if (raw.isSelf || !raw.data || String(raw.data.uidFrom) !== ownId) return raw;
+  return { ...raw, isSelf: true };
 }
 
 export interface ZaloClientOptions {
@@ -129,6 +148,8 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
   private loginInFlight = false;
   /** One pending requestOldMessagesPage per thread type; its old_messages reply is routed here. */
   private readonly oldMessageWaiters = new Map<ZaloThreadType, (messages: ZaloMessage[]) => void>();
+  /** Recently delivered live message/undo keys (insertion-ordered, capped) — see RECENT_LIVE_KEYS_CAP. */
+  private readonly recentLiveKeys = new Set<string>();
 
   constructor(opts: ZaloClientOptions) {
     super();
@@ -227,8 +248,12 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
     if (!this.api) throw new Error("Not logged in");
     this.listenerState = "reconnecting"; // until first "connected"
     const api = this.api;
+    // Live DMs (ws cmd 501 and 551) and group messages (521) all arrive here as
+    // zca-js UserMessage/GroupMessage objects and share one normalizer.
     this.api.listener.on("message", (raw) => {
-      const normalized = normalizeZaloMessage(raw as unknown as RawZaloMessage);
+      const r = raw as unknown as RawZaloMessage;
+      if (r?.data?.msgId != null && !this.firstLiveDelivery(`msg:${r.type}:${r.threadId}:${r.data.msgId}`)) return;
+      const normalized = normalizeZaloMessage(r);
       if (normalized?.content.kind === "unsupported") this.opts.debugLog?.("[zalo] unsupported message payload:", JSON.stringify(raw));
       if (normalized) this.emit("message", normalized);
     });
@@ -297,9 +322,20 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
     // on, so own recalls (any device) arrive too — surfaced via isSelf.
     this.api.listener.on("undo", (undo) => {
       const event = recallFromUndo(undo as unknown as RawUndo);
-      if (event) this.emitRecall(event);
+      if (event && this.firstLiveDelivery(`undo:${event.threadType}:${event.threadId}:${event.msgId}`)) this.emitRecall(event);
     });
     this.listenerManager.start(this.api);
+  }
+
+  /** True the first time a live frame key is seen, false for a repeat (e.g. the same DM on cmd 501 and 551). */
+  private firstLiveDelivery(key: string): boolean {
+    if (this.recentLiveKeys.has(key)) return false;
+    this.recentLiveKeys.add(key);
+    if (this.recentLiveKeys.size > RECENT_LIVE_KEYS_CAP) {
+      const oldest = this.recentLiveKeys.values().next().value;
+      if (oldest !== undefined) this.recentLiveKeys.delete(oldest);
+    }
+    return true;
   }
 
   private emitRecall(event: ZaloRecallEvent): void {
@@ -402,24 +438,41 @@ export class ZaloClient extends EventEmitter<ZaloClientEvents> {
   }
 
   /**
-   * Recent group history, normalized, marked historical and sorted oldest-first
-   * (best-effort backfill). Undos inside the history are emitted as "recall" events
-   * rather than returned — they would otherwise surface as "unsupported" messages.
+   * The newest `count` group messages, normalized, marked historical and sorted
+   * oldest-first (best-effort backfill). Pages through zca-js getCloudMessage (50 per
+   * page, newest first; one rate-limit token per page) following its lastMsgId/isOld
+   * cursor. Undos inside the history are emitted as "recall" events rather than
+   * returned — they would otherwise surface as "unsupported" messages. Zalo only
+   * serves what this web session may see, so older groups can legitimately return [].
    */
   async getGroupHistory(threadId: string, count = 30): Promise<ZaloMessage[]> {
-    if (!this.api) return [];
-    await this.rateLimiter.acquire();
-    const api = this.api; // re-read AFTER the wait — logout mid-wait must not use a dead api
-    if (!api) return [];
-    try {
-      const res = await api.getGroupChatHistory(threadId, count);
-      const { messages, recalls } = this.splitHistory((res.groupMsgs ?? []) as unknown as RawZaloMessage[]);
+    if (!this.api || count <= 0) return [];
+    const byId = new Map<string, ZaloMessage>();
+    let cursor: string | undefined;
+    let isOld: number | undefined;
+    const maxPages = Math.ceil(count / CLOUD_PAGE_SIZE) + 1; // +1: a page may be mostly undos
+    for (let page = 0; page < maxPages && byId.size < count; page++) {
+      await this.rateLimiter.acquire();
+      const api = this.api; // re-read AFTER the wait — logout mid-wait must not use a dead api
+      if (!api) break;
+      let res: Awaited<ReturnType<API["getCloudMessage"]>>;
+      try {
+        res = await api.getCloudMessage(threadId, cursor, cursor ? { isOld } : undefined);
+      } catch (err) {
+        if ((err as { code?: unknown }).code !== CLOUD_STOP_RETRY) console.warn(`getCloudMessage(${threadId}) failed:`, (err as Error).message);
+        break;
+      }
+      const ownId = api.getOwnId();
+      const raws = ((res.groupMsgs ?? []) as unknown as RawZaloMessage[]).map((raw) => markOwnHistory(raw, ownId));
+      const { messages, recalls } = this.splitHistory(raws);
       for (const recall of recalls) this.emitRecall(recall);
-      return messages;
-    } catch (err) {
-      console.warn(`getGroupChatHistory(${threadId}) failed:`, (err as Error).message);
-      return [];
+      for (const message of messages) byId.set(message.msgId, message);
+      // hasMore is the only "more exists" signal; a repeated cursor or a filtered empty page ends it too
+      if (!res.hasMore || !res.lastMsgId || res.lastMsgId === cursor || (raws.length === 0 && res.isFiltered)) break;
+      cursor = res.lastMsgId;
+      isOld = res.isOld;
     }
+    return [...byId.values()].sort((a, b) => a.timestamp - b.timestamp).slice(-count);
   }
 
   /**

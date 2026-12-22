@@ -1,14 +1,15 @@
 // Debug-only tap on the raw Zalo Web websocket: logs (decoded) frames whose cmd
-// zca-js 2.2.0 has no handler for. No Zalo library documents a message-EDIT event
-// (zca-js main, zlapi, Za-go, Zalo.Net all lack one); if Zalo Web delivers edits at
+// zca-js has no handler for. No Zalo library documents a message-EDIT event
+// (zca-js 2.4.0, zlapi, Za-go, Zalo.Net all lack one); if Zalo Web delivers edits at
 // all they would arrive here as an unhandled cmd, so a live session with
-// logging.level=debug is how to capture the payload. Never enabled outside debug:
+// logging.level=debug is how to capture the payload. (It also surfaced cmd 551 DMs,
+// which zca-js 2.2.0 dropped; 2.4.0 handles them.) Never enabled outside debug:
 // decoded frames contain message text.
 import { webcrypto } from "node:crypto";
 import { unzipSync } from "node:zlib";
 
-/** cmds zca-js 2.2.0 listen.js consumes (1 = cipher key, 2 = ping) — everything else is logged. */
-export const HANDLED_WS_CMDS: ReadonlySet<number> = new Set([1, 2, 501, 502, 510, 511, 521, 522, 601, 602, 610, 611, 612, 3000]);
+/** cmds zca-js 2.4.0 listen.js consumes (1 = cipher key, 2 = ping, 501/551 = DMs) — everything else is logged. */
+export const HANDLED_WS_CMDS: ReadonlySet<number> = new Set([1, 2, 501, 502, 510, 511, 521, 522, 551, 601, 602, 610, 611, 612, 3000]);
 
 const MAX_LOGGED_CHARS = 4000;
 
