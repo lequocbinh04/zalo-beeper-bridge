@@ -258,7 +258,9 @@ describe.skipIf(!lib)("E2EE media + history (real Rust OlmMachines)", () => {
       ghostPrefix: "sh-zalo_",
     } as unknown as OutboundHandlerDeps;
 
-    await new OutboundHandler(deps).handle(decrypted!);
+    const outbound = new OutboundHandler(deps);
+    await outbound.handle(decrypted!);
+    await outbound.whenIdle(); // the send runs on the portal queue
 
     expect(String((fetchMock.mock.calls[0] as unknown[] | undefined)?.[0])).toContain("/media/download/beeper.com/owner-upload");
     expect((sendImage.mock.calls[0]?.[2] as Buffer).equals(photo)).toBe(true);

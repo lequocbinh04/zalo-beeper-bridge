@@ -36,6 +36,8 @@ media:
   ffmpegPath: ffmpeg
   ffprobePath: ffprobe
   transcodeTimeoutMs: 120000
+  # Videos longer than this are not re-encoded (sent as-is or as a file)
+  maxVideoDurationSec: 600
 e2ee:
   # End-to-bridge encryption (see docs/e2ee-design.md). When true, the bridge bot gets
   # its own crypto device, encrypted rooms work in both directions, and NEW portals are

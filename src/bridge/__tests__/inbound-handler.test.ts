@@ -192,6 +192,28 @@ describe("InboundHandler media echo suppression", () => {
   });
 });
 
+describe("InboundHandler history vs echo markers", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("a historical self photo/text never consumes the marker of an in-flight Beeper send", async () => {
+    const deps = makeDeps(store);
+    const handler = new InboundHandler(deps);
+    deps.echo.expectMedia("t1", "image"); // Beeper photo upload in flight
+    deps.echo.expect("t1", "ok"); // Beeper text in flight
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("offline"); }));
+
+    // sync / reconnect replay delivers OLD self-sent messages
+    handler.handle({ ...withContent(selfText("m-old-photo", ""), { kind: "photo", url: "https://photo.zdn.vn/old.jpg" }), historical: true });
+    handler.handle({ ...selfText("m-old-ok", "ok"), historical: true });
+    await vi.waitFor(() => expect(store.hasMessage("m-old-ok")).toBe(true));
+    expect(deps.portals.getOrCreatePortal).toHaveBeenCalled(); // bridged as history, not dropped
+
+    // ...so the REAL echoes are still recognised and dropped
+    expect(deps.echo.consumeMedia("t1", "image", "m-live-photo")).toBe(true);
+    expect(deps.echo.consume("t1", "ok", "m-live-ok")).toBe(true);
+  });
+});
+
 describe("InboundHandler media rendering", () => {
   afterEach(() => vi.unstubAllGlobals());
 

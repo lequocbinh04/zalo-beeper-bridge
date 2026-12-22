@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { API } from "zca-js";
 import { ZaloClient, type ZaloRecallEvent } from "../zalo-client.ts";
 import type { RateLimiter } from "../rate-limiter.ts";
+import { ZaloUploadTimeoutError } from "../errors.ts";
 
 type FakeLimiter = { acquire: ReturnType<typeof vi.fn> };
 
@@ -382,5 +383,58 @@ describe("ZaloClient native voice/video sends", () => {
     release();
     expect(((await pending) as Error).message).toBe("Not logged in");
     expect(api.uploadAttachment).not.toHaveBeenCalled();
+  });
+});
+
+describe("ZaloClient upload safety", () => {
+  function withSharefile(api: API, sharefile: Record<string, unknown>): void {
+    Object.assign(api, { getContext: () => ({ settings: { features: { sharefile } } }) });
+  }
+
+  it("rejects a restricted extension BEFORE arming or posting (zca-js would post the caption first)", async () => {
+    const { client } = makeClient();
+    const { api } = stubApi();
+    withSharefile(api, { restricted_ext_file: ["exe", "bat"], max_size_share_file_v3: 1024 });
+    setApi(client, api);
+    const onBeforeSend = vi.fn();
+
+    await expect(client.sendFile("u1", "user", Buffer.from("MZ"), "setup.EXE", "the installer", onBeforeSend)).rejects.toThrow(/\.exe/);
+    expect(onBeforeSend).not.toHaveBeenCalled();
+    expect(api.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("rejects a file over Zalo's share-size limit up front", async () => {
+    const { client } = makeClient();
+    const { api } = stubApi();
+    withSharefile(api, { restricted_ext_file: [], max_size_share_file_v3: 1 });
+    setApi(client, api);
+
+    await expect(client.sendFile("u1", "user", Buffer.alloc(1024 * 1024 + 1), "big.zip")).rejects.toThrow(/1MB/);
+    expect(api.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("still sends when the account settings are unavailable (zca-js enforces them itself)", async () => {
+    const { client } = makeClient();
+    const { api } = stubApi(); // no getContext
+    setApi(client, api);
+    await expect(client.sendFile("u1", "user", Buffer.from("x"), "a.pdf")).resolves.toEqual(["m1"]);
+  });
+
+  it("bounds sendImage by the upload timeout and reports it as a ZaloUploadTimeoutError", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client } = makeClient({ uploadTimeoutMs: 1_000 });
+      const { api } = stubApi();
+      vi.mocked(api.sendMessage).mockImplementationOnce(() => new Promise(() => {}));
+      setApi(client, api);
+
+      const pending = client.sendImage("u1", "user", Buffer.from("x"), "a.jpg", 1, 1).catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(1_001);
+      const err = await pending;
+      expect(err).toBeInstanceOf(ZaloUploadTimeoutError);
+      expect((err as Error).message).toMatch(/sending a\.jpg timed out/);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

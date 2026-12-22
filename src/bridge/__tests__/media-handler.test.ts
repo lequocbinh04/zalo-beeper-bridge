@@ -187,8 +187,8 @@ describe("bridgeInboundVoice", () => {
     expect(uploadContent).toHaveBeenCalledWith(Buffer.from("ogg-opus"), { type: "audio/ogg", name: "zalo-voice.ogg" });
     expect(sendMessage).toHaveBeenCalledWith("!r:x", {
       msgtype: "m.audio",
-      body: "Voice message",
-      filename: "zalo-voice.ogg",
+      // body === filename and no separate `filename`: nothing for clients to show as a caption
+      body: "zalo-voice.ogg",
       url: "mxc://beeper.local/zalo-voice.ogg",
       info: { mimetype: "audio/ogg", size: 8, duration: 3210 },
       "org.matrix.msc1767.audio": { duration: 3210 },
@@ -208,11 +208,25 @@ describe("bridgeInboundVoice", () => {
     const content = sendMessage.mock.calls[0]?.[1];
     expect(content).toMatchObject({
       msgtype: "m.audio",
-      filename: "zalo-voice.m4a",
+      body: "zalo-voice.m4a",
       info: { mimetype: "audio/mp4", duration: 1500 },
       "org.matrix.msc3245.voice": {},
       "org.matrix.msc1767.audio": { duration: 1500 },
     });
+  });
+
+  it("skips conversion (no truncated voice note) when it is longer than the voice cap", async () => {
+    stubFetchByUrl({ "voice.zdn.vn": fakeResponse(200, { "content-type": "audio/mp4" }) });
+    const { intent, sendMessage } = fakeIntent();
+    const tc = fakeTranscoder({ toOggOpus: vi.fn(async () => Buffer.from("ogg")) });
+    Object.assign(tc, { maxVoiceSeconds: 60 });
+
+    await bridgeInboundVoice(intent, "!r:x", { url: "https://voice.zdn.vn/long.m4a", durationMs: 61_000 }, 1000, tc);
+
+    expect(tc.toOggOpus).not.toHaveBeenCalled();
+    const content = sendMessage.mock.calls[0]?.[1];
+    expect(content).toMatchObject({ body: "zalo-voice.m4a", info: { mimetype: "audio/mp4", duration: 61_000 }, "org.matrix.msc3245.voice": {} });
+    expect(content).not.toHaveProperty("filename"); // a body ≠ filename would render as a caption
   });
 
   it("refuses up front when the declared size exceeds the cap", async () => {
@@ -410,7 +424,7 @@ describe("encrypted rooms (E2EE): every upload is an encrypted attachment", () =
 
     const content = sendMessage.mock.calls[0]?.[1] ?? {};
     expect(content).not.toHaveProperty("url");
-    expect(content).toMatchObject({ msgtype: "m.audio", filename: "zalo-voice.ogg", info: { mimetype: "audio/ogg" }, "org.matrix.msc3245.voice": {} });
+    expect(content).toMatchObject({ msgtype: "m.audio", body: "zalo-voice.ogg", info: { mimetype: "audio/ogg" }, "org.matrix.msc3245.voice": {} });
     expectEncryptedUpload(uploads, content.file, Buffer.from("ogg-opus"));
   });
 

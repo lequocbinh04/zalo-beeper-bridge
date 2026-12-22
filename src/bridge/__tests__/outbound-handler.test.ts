@@ -8,6 +8,7 @@ import { OutboundHandler, type OutboundHandlerDeps } from "../outbound-handler.t
 import type { PortalRow } from "../mapping-store.ts";
 import { downloadMatrixMedia } from "../media-handler.ts";
 import { encryptAttachment, toEncryptedFile } from "../../matrix/e2ee/attachments.ts";
+import { ZaloUploadTimeoutError } from "../../zalo/errors.ts";
 
 vi.mock("../media-handler.ts", () => ({
   downloadMatrixMedia: vi.fn(async () => ({ buffer: Buffer.from("fakepng"), mimetype: "image/png" })),
@@ -27,6 +28,7 @@ function mockEcho() {
     cancel: vi.fn(),
     cancelImage: vi.fn(),
     cancelMedia: vi.fn(),
+    extendMedia: vi.fn(),
     consume: vi.fn(() => false),
     consumeImage: vi.fn(() => false),
     consumeMedia: vi.fn(() => false),
@@ -84,6 +86,18 @@ function makeDeps() {
   return { deps, echo, zalo, store, transcoder };
 }
 
+/** handle() resolves once the event is QUEUED; assert only after the portal queue drains. */
+function drained(target: OutboundHandler | OutboundHandlerDeps) {
+  const handler = target instanceof OutboundHandler ? target : new OutboundHandler(target);
+  return {
+    handle: async (event: WeakEvent): Promise<boolean> => {
+      const queued = await handler.handle(event);
+      await handler.whenIdle();
+      return queued;
+    },
+  };
+}
+
 function mediaEvent(body: string, filename = "photo.jpg"): WeakEvent {
   return {
     type: "m.room.message",
@@ -134,13 +148,14 @@ describe("OutboundHandler media echo markers", () => {
 
     release();
     await done;
+    await handler.whenIdle();
     expect(echo.expectMedia).toHaveBeenCalledWith("t1", "image");
     expect(echo.expect).toHaveBeenCalledWith("t1", "my caption");
     // success narrows the blind marker to the msgIds the send returned
     expect(echo.settleMedia).toHaveBeenCalledWith("t1", "image", 1, ["m1"]);
   });
 
-  it("cancels image and caption markers when the send fails after arming", async () => {
+  it("cancels the image marker but lets the caption marker expire when the send fails after arming", async () => {
     const { deps, echo, zalo } = makeDeps();
     zalo.sendImage = sendImageArmingThen(async (onBeforeSend) => {
       onBeforeSend?.();
@@ -148,9 +163,10 @@ describe("OutboundHandler media echo markers", () => {
     });
     const handler = new OutboundHandler(deps);
 
-    await handler.handle(mediaEvent("my caption"));
+    await drained(handler).handle(mediaEvent("my caption"));
     expect(echo.cancelMedia).toHaveBeenCalledWith("t1", "image", 1);
-    expect(echo.cancel).toHaveBeenCalledWith("t1", "my caption");
+    // zca-js may have posted the caption before failing — its echo must still be absorbed
+    expect(echo.cancel).not.toHaveBeenCalled();
     expect(echo.settleMedia).not.toHaveBeenCalled();
   });
 
@@ -162,7 +178,7 @@ describe("OutboundHandler media echo markers", () => {
     });
     const handler = new OutboundHandler(deps);
 
-    await handler.handle(mediaEvent("photo.jpg")); // body === filename → no caption
+    await drained(handler).handle(mediaEvent("photo.jpg")); // body === filename → no caption
     expect(echo.cancelMedia).toHaveBeenCalledWith("t1", "image", 1);
     expect(echo.cancel).not.toHaveBeenCalled();
   });
@@ -172,7 +188,7 @@ describe("OutboundHandler media echo markers", () => {
     vi.mocked(downloadMatrixMedia).mockRejectedValueOnce(new Error("download boom"));
     const handler = new OutboundHandler(deps);
 
-    await handler.handle(mediaEvent("my caption"));
+    await drained(handler).handle(mediaEvent("my caption"));
     expect(echo.expectMedia).not.toHaveBeenCalled();
     expect(echo.cancelMedia).not.toHaveBeenCalled();
     expect(echo.cancel).not.toHaveBeenCalled();
@@ -188,7 +204,7 @@ describe("OutboundHandler media echo markers", () => {
     );
     const handler = new OutboundHandler(deps);
 
-    await handler.handle({
+    await drained(handler).handle({
       type: "m.room.message",
       room_id: ROOM,
       sender: OWNER,
@@ -205,7 +221,7 @@ describe("OutboundHandler media echo markers", () => {
     zalo.sendText.mockRejectedValueOnce(new Error("nope"));
     const handler = new OutboundHandler(deps);
 
-    await handler.handle({
+    await drained(handler).handle({
       type: "m.room.message",
       room_id: ROOM,
       sender: OWNER,
@@ -237,7 +253,7 @@ describe("OutboundHandler files", () => {
   it("treats body as the file name (not a caption) when `filename` is absent (MSC2530)", async () => {
     const { deps, echo, zalo } = makeDeps();
     zalo.sendFile = armingSend();
-    await new OutboundHandler(deps).handle(
+    await drained(deps).handle(
       ownerEvent({ msgtype: "m.file", body: "report.pdf", url: "mxc://beeper.local/f", info: { mimetype: "application/pdf" } }),
     );
     expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "report.pdf", "", expect.any(Function));
@@ -247,7 +263,7 @@ describe("OutboundHandler files", () => {
   it("arms a text marker for a file caption — zca-js posts it as a separate message", async () => {
     const { deps, echo, zalo } = makeDeps();
     zalo.sendFile = armingSend(["m-cap", "m-file"]);
-    await new OutboundHandler(deps).handle(
+    await drained(deps).handle(
       ownerEvent({ msgtype: "m.file", body: "see attached", filename: "report.pdf", url: "mxc://beeper.local/f", info: { mimetype: "application/pdf" } }),
     );
     expect(echo.expectMedia).toHaveBeenCalledWith("t1", "file");
@@ -258,7 +274,7 @@ describe("OutboundHandler files", () => {
   it("arms an IMAGE marker when an m.file is a jpg (zca-js uploads it as a photo)", async () => {
     const { deps, echo, zalo } = makeDeps();
     zalo.sendFile = armingSend();
-    await new OutboundHandler(deps).handle(
+    await drained(deps).handle(
       ownerEvent({ msgtype: "m.file", body: "scan.jpg", url: "mxc://beeper.local/f", info: { mimetype: "image/jpeg" } }),
     );
     expect(echo.expectMedia).toHaveBeenCalledWith("t1", "image");
@@ -267,7 +283,7 @@ describe("OutboundHandler files", () => {
   it("sends non-voice m.audio as a file", async () => {
     const { deps, echo, zalo } = makeDeps();
     zalo.sendFile = armingSend();
-    await new OutboundHandler(deps).handle(
+    await drained(deps).handle(
       ownerEvent({ msgtype: "m.audio", body: "song.mp3", url: "mxc://beeper.local/a", info: { mimetype: "audio/mpeg" } }),
     );
     expect(zalo.sendVoice).not.toHaveBeenCalled();
@@ -292,7 +308,7 @@ describe("OutboundHandler voice notes", () => {
     transcoder.toM4aAac.mockResolvedValueOnce(m4a);
     zalo.sendVoice = armingSend(["m-voice"]);
 
-    await new OutboundHandler(deps).handle(ownerEvent(voiceContent, "$voice"));
+    await drained(deps).handle(ownerEvent(voiceContent, "$voice"));
 
     expect(transcoder.toM4aAac).toHaveBeenCalledWith(expect.any(Buffer), "ogg");
     expect(zalo.sendVoice).toHaveBeenCalledWith("t1", "user", m4a, "voice.m4a", expect.any(Function));
@@ -306,14 +322,14 @@ describe("OutboundHandler voice notes", () => {
   it("sends AAC input as-is when ffmpeg is unavailable", async () => {
     const { deps, zalo } = makeDeps();
     zalo.sendVoice = armingSend();
-    await new OutboundHandler(deps).handle(ownerEvent({ ...voiceContent, info: { mimetype: "audio/mp4" } }));
+    await drained(deps).handle(ownerEvent({ ...voiceContent, info: { mimetype: "audio/mp4" } }));
     expect(zalo.sendVoice).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "voice.m4a", expect.any(Function));
   });
 
   it("falls back to an audio file when OGG can't be converted", async () => {
     const { deps, echo, zalo } = makeDeps();
     zalo.sendFile = armingSend();
-    await new OutboundHandler(deps).handle(ownerEvent(voiceContent));
+    await drained(deps).handle(ownerEvent(voiceContent));
     expect(zalo.sendVoice).not.toHaveBeenCalled();
     expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "Voice_message.ogg", "", expect.any(Function));
     expect(echo.expectMedia).toHaveBeenCalledWith("t1", "file");
@@ -326,7 +342,7 @@ describe("OutboundHandler voice notes", () => {
       onBeforeSend?.();
       throw new Error("forward failed");
     });
-    await new OutboundHandler(deps).handle(ownerEvent(voiceContent));
+    await drained(deps).handle(ownerEvent(voiceContent));
     expect(echo.cancelMedia).toHaveBeenCalledWith("t1", "voice", 1);
     expect(echo.settleMedia).not.toHaveBeenCalled();
   });
@@ -344,7 +360,7 @@ describe("OutboundHandler video", () => {
     transcoder.probe.mockResolvedValueOnce(h264);
     zalo.sendVideo = armingSend(["m-video"]);
 
-    await new OutboundHandler(deps).handle(
+    await drained(deps).handle(
       ownerEvent({
         msgtype: "m.video",
         body: "look at this",
@@ -377,7 +393,7 @@ describe("OutboundHandler video", () => {
     transcoder.extractThumbnail.mockResolvedValueOnce(frame);
     zalo.sendVideo = armingSend();
 
-    await new OutboundHandler(deps).handle(
+    await drained(deps).handle(
       ownerEvent({ msgtype: "m.video", body: "IMG_1.MOV", url: "mxc://beeper.local/v", info: { mimetype: "video/quicktime" } }),
     );
 
@@ -396,7 +412,7 @@ describe("OutboundHandler video", () => {
     transcoder.probe.mockResolvedValueOnce({ ...h264, videoCodec: "vp9", formatName: "matroska,webm" });
     zalo.sendFile = armingSend();
 
-    await new OutboundHandler(deps).handle(
+    await drained(deps).handle(
       ownerEvent({ msgtype: "m.video", body: "clip.webm", url: "mxc://beeper.local/v", info: { mimetype: "video/webm" } }),
     );
 
@@ -408,7 +424,7 @@ describe("OutboundHandler video", () => {
   it("falls back to a file send when no thumbnail can be produced", async () => {
     const { deps, zalo } = makeDeps(); // no ffprobe → trusts video/mp4; no ffmpeg → no frame
     zalo.sendFile = armingSend();
-    await new OutboundHandler(deps).handle(
+    await drained(deps).handle(
       ownerEvent({ msgtype: "m.video", body: "clip.mp4", url: "mxc://beeper.local/v", info: { mimetype: "video/mp4" } }),
     );
     expect(zalo.sendVideo).not.toHaveBeenCalled();
@@ -448,7 +464,7 @@ describe("OutboundHandler media from encrypted rooms (EncryptedFile under `file`
     serve({ "mxc://beeper.local/encimg": up.ciphertext });
     zalo.sendImage = armingSend(["m-img"]);
 
-    await new OutboundHandler(deps).handle(ownerEvent({ msgtype: "m.image", body: "IMG.jpg", file: up.file, info: { mimetype: "image/jpeg" } }));
+    await drained(deps).handle(ownerEvent({ msgtype: "m.image", body: "IMG.jpg", file: up.file, info: { mimetype: "image/jpeg" } }));
 
     expect(vi.mocked(downloadMatrixMedia).mock.calls[0]?.[2]).toBe("mxc://beeper.local/encimg");
     const sent = zalo.sendImage.mock.calls[0]?.[2] as Buffer;
@@ -463,7 +479,7 @@ describe("OutboundHandler media from encrypted rooms (EncryptedFile under `file`
     serve({ "mxc://beeper.local/encpdf": up.ciphertext });
     zalo.sendFile = armingSend();
 
-    await new OutboundHandler(deps).handle(ownerEvent({ msgtype: "m.file", body: "contract", file: up.file, info: { mimetype: "application/pdf" } }));
+    await drained(deps).handle(ownerEvent({ msgtype: "m.file", body: "contract", file: up.file, info: { mimetype: "application/pdf" } }));
 
     expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", plain, "contract.pdf", "", expect.any(Function));
   });
@@ -476,7 +492,7 @@ describe("OutboundHandler media from encrypted rooms (EncryptedFile under `file`
     tampered[0] = (tampered[0] ?? 0) ^ 0xff;
     serve({ "mxc://beeper.local/tampered": tampered });
 
-    await new OutboundHandler(deps).handle(ownerEvent({ msgtype: "m.image", body: "x.jpg", file: up.file, info: { mimetype: "image/jpeg" } }));
+    await drained(deps).handle(ownerEvent({ msgtype: "m.image", body: "x.jpg", file: up.file, info: { mimetype: "image/jpeg" } }));
 
     expect(zalo.sendImage).not.toHaveBeenCalled();
     expect(echo.expectMedia).not.toHaveBeenCalled();
@@ -491,7 +507,7 @@ describe("OutboundHandler media from encrypted rooms (EncryptedFile under `file`
     transcoder.toM4aAac.mockResolvedValueOnce(Buffer.from("m4a"));
     zalo.sendVoice = armingSend();
 
-    await new OutboundHandler(deps).handle(
+    await drained(deps).handle(
       ownerEvent({ msgtype: "m.audio", body: "Voice message", file: up.file, info: { mimetype: "audio/ogg" }, "org.matrix.msc3245.voice": {} }),
     );
 
@@ -508,7 +524,7 @@ describe("OutboundHandler media from encrypted rooms (EncryptedFile under `file`
     transcoder.probe.mockResolvedValueOnce({ formatName: "mov,mp4,m4a,3gp,3g2,mj2", videoCodec: "h264", audioCodec: "aac", durationMs: 1000, width: 2, height: 2 });
     zalo.sendVideo = armingSend();
 
-    await new OutboundHandler(deps).handle(
+    await drained(deps).handle(
       ownerEvent({ msgtype: "m.video", body: "clip.mp4", file: v.file, info: { mimetype: "video/mp4", thumbnail_file: t.file, thumbnail_info: { mimetype: "image/jpeg" } } }),
     );
 
@@ -527,12 +543,238 @@ describe("OutboundHandler media from encrypted rooms (EncryptedFile under `file`
     transcoder.extractThumbnail.mockResolvedValueOnce(Buffer.from("frame"));
     zalo.sendVideo = armingSend();
 
-    await new OutboundHandler(deps).handle(
+    await drained(deps).handle(
       ownerEvent({ msgtype: "m.video", body: "clip.mp4", file: v.file, info: { mimetype: "video/mp4", thumbnail_file: t.file, thumbnail_info: { mimetype: "image/jpeg" } } }),
     );
 
     expect(transcoder.extractThumbnail).toHaveBeenCalledWith(video, "mp4");
     const sent = zalo.sendVideo.mock.calls[0]?.[2] as { thumbnail: Buffer };
     expect(sent.thumbnail.toString()).toBe("frame");
+  });
+});
+
+function useDefaultDownload(): void {
+  vi.mocked(downloadMatrixMedia).mockReset();
+  vi.mocked(downloadMatrixMedia).mockImplementation(async () => ({ buffer: Buffer.from("fakepng"), mimetype: "image/png" }));
+}
+
+function noticeSpy(deps: OutboundHandlerDeps) {
+  const sendMessage = vi.fn(async (_room: string, _content: Record<string, unknown>) => ({ event_id: "$notice" }));
+  (deps as unknown as { bridge: unknown }).bridge = { getIntent: () => ({ sendMessage }) };
+  return sendMessage;
+}
+
+const fileEvent = (eventId: string, roomId = ROOM) =>
+  ({ ...ownerEvent({ msgtype: "m.file", body: "a.pdf", url: "mxc://beeper.local/f", info: { mimetype: "application/pdf" } }, eventId), room_id: roomId }) as WeakEvent;
+const textEvent = (eventId: string, body: string, roomId = ROOM) => ({ ...ownerEvent({ msgtype: "m.text", body }, eventId), room_id: roomId }) as WeakEvent;
+
+function gated() {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { gate, release };
+}
+
+describe("OutboundHandler per-portal queue", () => {
+  beforeEach(useDefaultDownload);
+
+  it("handle() resolves once queued, while the slow media send is still running", async () => {
+    const { deps, zalo, store } = makeDeps();
+    const { gate, release } = gated();
+    zalo.sendFile = vi.fn(async () => {
+      await gate; // transcode/upload taking minutes
+      return ["m-file"];
+    });
+    const handler = new OutboundHandler(deps);
+
+    await handler.handle(fileEvent("$f")); // the transaction ack is not held hostage
+    await vi.waitFor(() => expect(zalo.sendFile).toHaveBeenCalled());
+    expect(store.recordMessage).not.toHaveBeenCalled();
+
+    release();
+    await handler.whenIdle();
+    expect(store.recordMessage).toHaveBeenCalledWith("m-file", ROOM, "$f", "outbound");
+  });
+
+  it("keeps FIFO order within a portal: a text sent after a file waits for it", async () => {
+    const { deps, zalo } = makeDeps();
+    const { gate, release } = gated();
+    const order: string[] = [];
+    zalo.sendFile = vi.fn(async () => {
+      order.push("file:start");
+      await gate;
+      order.push("file:end");
+      return ["m-file"];
+    });
+    zalo.sendText = vi.fn(async () => {
+      order.push("text");
+      return { msgId: "m-text" };
+    });
+    const handler = new OutboundHandler(deps);
+
+    await handler.handle(fileEvent("$1"));
+    await handler.handle(textEvent("$2", "after the file"));
+    await vi.waitFor(() => expect(order).toEqual(["file:start"]));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).toEqual(["file:start"]); // the text did not overtake
+
+    release();
+    await handler.whenIdle();
+    expect(order).toEqual(["file:start", "file:end", "text"]);
+  });
+
+  it("does not hold up other portals", async () => {
+    const { deps, zalo, store } = makeDeps();
+    const OTHER: PortalRow = { thread_id: "t2", thread_type: "user", room_id: "!other:beeper.local", name: null };
+    store.getPortalByRoom.mockImplementation((roomId?: string) => (roomId === OTHER.room_id ? OTHER : PORTAL));
+    const { gate, release } = gated();
+    zalo.sendFile = vi.fn(async () => {
+      await gate;
+      return ["m-file"];
+    });
+    const handler = new OutboundHandler(deps);
+
+    await handler.handle(fileEvent("$slow"));
+    await handler.handle(textEvent("$fast", "other chat", OTHER.room_id));
+    await vi.waitFor(() => expect(zalo.sendText).toHaveBeenCalledWith("t2", "user", "other chat", undefined, expect.any(Function), []));
+
+    release();
+    await handler.whenIdle();
+  });
+
+  it("survives a task that throws: later events in the portal still go out", async () => {
+    const { deps, zalo, store } = makeDeps();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    store.getZaloTargetByEventId.mockImplementationOnce(() => {
+      throw new Error("db locked");
+    });
+    const handler = new OutboundHandler(deps);
+
+    await handler.handle({ type: "m.reaction", room_id: ROOM, sender: OWNER, event_id: "$r", content: { "m.relates_to": { event_id: "$x", key: "👍" } } } as unknown as WeakEvent);
+    await handler.handle(textEvent("$t", "still delivered"));
+    await handler.whenIdle();
+
+    expect(zalo.sendText).toHaveBeenCalledWith("t1", "user", "still delivered", undefined, expect.any(Function), []);
+    expect(error.mock.calls.some((c) => String(c[0]).includes("m.reaction"))).toBe(true);
+    error.mockRestore();
+  });
+
+  it("drops a transaction retry of an event that is still waiting in the queue", async () => {
+    const { deps, zalo } = makeDeps();
+    const { gate, release } = gated();
+    zalo.sendFile = vi.fn(async () => {
+      await gate;
+      return ["m-file"];
+    });
+    const handler = new OutboundHandler(deps);
+
+    await handler.handle(fileEvent("$dup"));
+    await handler.handle(fileEvent("$dup")); // homeserver redelivered the transaction
+    release();
+    await handler.whenIdle();
+    expect(zalo.sendFile).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("OutboundHandler m.image routing", () => {
+  beforeEach(useDefaultDownload);
+
+  it("sends a HEIC image as a file, armed with a FILE marker (that is how it echoes back)", async () => {
+    const { deps, echo, zalo } = makeDeps();
+    zalo.sendFile = armingSend();
+    await drained(deps).handle(
+      ownerEvent({ msgtype: "m.image", body: "IMG_1.HEIC", filename: "IMG_1.HEIC", url: "mxc://beeper.local/h", info: { mimetype: "image/heic" } }),
+    );
+    expect(zalo.sendImage).not.toHaveBeenCalled();
+    expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "IMG_1.HEIC", "", expect.any(Function));
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "file");
+  });
+
+  it("names an untitled image/heic .heic (not .jpg, which zca-js would treat as a photo)", async () => {
+    const { deps, zalo } = makeDeps();
+    zalo.sendFile = armingSend();
+    await drained(deps).handle(ownerEvent({ msgtype: "m.image", body: "image", url: "mxc://beeper.local/h", info: { mimetype: "image/heic" } }));
+    expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "image.heic", "", expect.any(Function));
+  });
+
+  it("lower-cases an uppercase .GIF so zca-js takes its gif path and the image marker matches", async () => {
+    const { deps, echo, zalo } = makeDeps();
+    zalo.sendImage = armingSend();
+    await drained(deps).handle(
+      ownerEvent({ msgtype: "m.image", body: "ANIM.GIF", filename: "ANIM.GIF", url: "mxc://beeper.local/g", info: { mimetype: "image/gif" } }),
+    );
+    expect(zalo.sendImage.mock.calls[0]?.[3]).toBe("ANIM.gif");
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "image");
+  });
+
+  it("normalises the extension on the file path too (m.file named SCAN.JPG)", async () => {
+    const { deps, echo, zalo } = makeDeps();
+    zalo.sendFile = armingSend();
+    await drained(deps).handle(
+      ownerEvent({ msgtype: "m.file", body: "see scan", filename: "SCAN.JPG", url: "mxc://beeper.local/s", info: { mimetype: "image/jpeg" } }),
+    );
+    expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "SCAN.jpg", "see scan", expect.any(Function));
+    expect(echo.expectMedia).toHaveBeenCalledWith("t1", "image");
+    expect(echo.expect).not.toHaveBeenCalled(); // a jpg caption rides on the photo, no separate text echo
+  });
+});
+
+describe("OutboundHandler send failures", () => {
+  beforeEach(useDefaultDownload);
+
+  it("on an upload timeout keeps the echo marker alive for zca-js's 5-minute window and says it may still arrive", async () => {
+    const { deps, echo, zalo } = makeDeps();
+    const notices = noticeSpy(deps);
+    zalo.sendFile = vi.fn(async (...args: unknown[]) => {
+      (args[args.length - 1] as () => void)();
+      throw new ZaloUploadTimeoutError("sending a.pdf timed out after 180s");
+    });
+
+    await drained(deps).handle(fileEvent("$late"));
+
+    expect(echo.extendMedia).toHaveBeenCalledWith("t1", "file", 1, 5 * 60_000);
+    expect(echo.cancelMedia).not.toHaveBeenCalled();
+    expect(notices.mock.calls[0]?.[1]?.body).toMatch(/may still arrive/);
+  });
+
+  it("leaves a file caption's marker armed when the file fails after zca-js posted the caption", async () => {
+    const { deps, echo, zalo } = makeDeps();
+    const notices = noticeSpy(deps);
+    zalo.sendFile = vi.fn(async (...args: unknown[]) => {
+      (args[args.length - 1] as () => void)();
+      throw new Error('File extension "exe" is not allowed');
+    });
+
+    await drained(deps).handle(
+      ownerEvent({ msgtype: "m.file", body: "the installer", filename: "setup.exe", url: "mxc://beeper.local/e", info: { mimetype: "application/octet-stream" } }),
+    );
+
+    expect(echo.expect).toHaveBeenCalledWith("t1", "the installer");
+    expect(echo.cancel).not.toHaveBeenCalled(); // its echo may still be on the way
+    expect(echo.cancelMedia).toHaveBeenCalledWith("t1", "file", 1);
+    expect(notices.mock.calls[0]?.[1]?.body).toMatch(/caption may already have been delivered/);
+  });
+
+  it("sends an over-long voice note as a file instead of truncating it", async () => {
+    const { deps, zalo, transcoder } = makeDeps();
+    Object.assign(transcoder, { maxVoiceSeconds: 60 });
+    zalo.sendFile = armingSend();
+    await drained(deps).handle(
+      ownerEvent({ msgtype: "m.audio", body: "Voice message", url: "mxc://beeper.local/v", info: { mimetype: "audio/ogg", duration: 61_000 }, "org.matrix.msc3245.voice": {} }),
+    );
+    expect(transcoder.toM4aAac).not.toHaveBeenCalled();
+    expect(zalo.sendVoice).not.toHaveBeenCalled();
+    expect(zalo.sendFile).toHaveBeenCalled();
+  });
+
+  it("does not re-encode a non-playable video longer than the video cap", async () => {
+    const { deps, zalo, transcoder } = makeDeps();
+    Object.assign(transcoder, { maxVideoSeconds: 600 });
+    transcoder.probe.mockResolvedValueOnce({ formatName: "mov,mp4,m4a,3gp,3g2,mj2", videoCodec: "hevc", durationMs: 700_000 });
+    zalo.sendFile = armingSend();
+    await drained(deps).handle(ownerEvent({ msgtype: "m.video", body: "long.mov", url: "mxc://beeper.local/v", info: { mimetype: "video/quicktime" } }));
+    expect(transcoder.toH264Mp4).not.toHaveBeenCalled();
+    expect(zalo.sendFile).toHaveBeenCalledWith("t1", "user", expect.any(Buffer), "long.mov", "", expect.any(Function));
   });
 });

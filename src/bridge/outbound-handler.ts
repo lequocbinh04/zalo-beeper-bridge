@@ -1,6 +1,9 @@
 // Outbound pipeline: owner's Matrix events in a portal room → Zalo thread.
 // Handles text (+reply quote, +edit), images, voice notes, videos, files,
-// reactions, and recalls.
+// reactions, and recalls. Work runs on a per-portal FIFO queue: handle() returns
+// as soon as the event is queued, so a slow media send (transcode + upload, up to
+// minutes) neither holds the appservice transaction ack — stalling every portal —
+// nor lets the owner's next message overtake it within the same conversation.
 // Guards against two echo loops:
 //   1. bridge-posted events (own phone messages double-puppeted as owner) — skipped via event_id
 //   2. selfListen re-delivery of what we just sent — registered with EchoSuppressor
@@ -12,6 +15,7 @@ import { decryptAttachment, mediaSource, type EncryptedFile } from "../matrix/e2
 import { mentionsFromUserIds, parseOutboundMentions } from "./mentions.ts";
 import type { MappingStore, PortalRow } from "./mapping-store.ts";
 import { extForMime, isZaloPlayableMp4, Transcoder } from "./transcode.ts";
+import { ZCA_UPLOAD_CALLBACK_TTL_MS, ZaloUploadTimeoutError } from "../zalo/errors.ts";
 import type { ZaloClient } from "../zalo/zalo-client.ts";
 
 /** Removes the Matrix rich-reply fallback ("> <@user> quoted text" lines + blank line). */
@@ -30,6 +34,8 @@ export const SELF_BRIDGE_MARKER = "com.zalo-bridge.self";
 
 const MIME_EXT: Record<string, string> = {
   "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp",
+  // Not photos to zca-js: these must keep their real extension so they go out as files
+  "image/heic": "heic", "image/heif": "heif", "image/avif": "avif", "image/bmp": "bmp", "image/tiff": "tiff",
   "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm",
   "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/aac": "aac", "audio/wav": "wav",
   "application/pdf": "pdf", "application/zip": "zip", "text/plain": "txt", "text/csv": "csv", "application/json": "json",
@@ -68,6 +74,18 @@ interface MatrixMediaContent {
 /** Arms echo markers at real send time; `captionEchoesAsText` = caption arrives as its own text echo. */
 type EchoArmer = (kind: EchoMediaKind, captionEchoesAsText: boolean) => () => void;
 
+/**
+ * `filename` with its extension lower-cased when zca-js would upload it as a photo
+ * (jpg/jpeg/png/webp/gif), else null. zca-js lower-cases the extension for the
+ * upload but compares it case-sensitively for its gif and caption paths, so
+ * "IMG.GIF" would otherwise leave as a file while we expect an image echo.
+ */
+export function zaloPhotoFilename(filename: `${string}.${string}`): `${string}.${string}` | null {
+  const dot = filename.lastIndexOf(".");
+  const ext = filename.slice(dot + 1).toLowerCase();
+  return ZALO_IMAGE_EXTS.has(ext) ? (`${filename.slice(0, dot)}.${ext}` as `${string}.${string}`) : null;
+}
+
 /** Build a `name.ext` filename — zca-js routes attachments by extension. */
 export function buildFilename(msgtype: string, nameHint: string | undefined, mimetype: string): `${string}.${string}` {
   const base = (nameHint || msgtype.replace("m.", "")).replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -97,34 +115,69 @@ export interface OutboundHandlerDeps {
 export class OutboundHandler {
   private readonly deps: OutboundHandlerDeps;
   private readonly transcoder: Transcoder;
+  /** room_id → tail of that portal's send chain (FIFO; a failure never breaks it). */
+  private readonly portalQueues = new Map<string, Promise<void>>();
 
   constructor(deps: OutboundHandlerDeps) {
     this.deps = deps;
     this.transcoder = deps.transcoder ?? new Transcoder();
   }
 
-  /** Returns true when the event belonged to a portal room (handled or intentionally ignored). */
+  /**
+   * Returns true when the event belonged to a portal room (handled or intentionally
+   * ignored). Resolves once the event is QUEUED — the Zalo send itself runs on the
+   * portal's queue (see whenIdle).
+   */
   async handle(event: WeakEvent): Promise<boolean> {
     if (!event.room_id) return false;
     const portal = this.deps.store.getPortalByRoom(event.room_id);
     if (!portal) return false;
+    if (!this.admit(event)) return true;
+    // Reactions/redactions queue too: one aimed at a video still uploading must wait
+    // until that video has a Zalo msgId to target.
+    this.enqueue(portal.room_id, `${event.type} ${event.event_id ?? ""}`, () => this.dispatch(event, portal));
+    return true;
+  }
 
-    // Reactions and redactions are owner-only signals against a bridged message
-    if (event.type === "m.reaction") return this.handleReaction(event, portal);
-    if (event.type === "m.room.redaction") return this.handleRedaction(event, portal);
-    if (event.type !== "m.room.message") return true;
+  /** Resolves once every portal queue has drained (tests; graceful shutdown). */
+  async whenIdle(): Promise<void> {
+    while (this.portalQueues.size) await Promise.all([...this.portalQueues.values()]);
+  }
+
+  private enqueue(roomId: string, label: string, work: () => Promise<unknown>): void {
+    const prior = this.portalQueues.get(roomId) ?? Promise.resolve();
+    const next = prior
+      .then(work)
+      .then(
+        () => undefined,
+        (err: unknown) => console.error(`[outbound] ${label} failed:`, err instanceof Error ? err.message : err),
+      )
+      .finally(() => {
+        if (this.portalQueues.get(roomId) === next) this.portalQueues.delete(roomId);
+      });
+    this.portalQueues.set(roomId, next);
+  }
+
+  /**
+   * Synchronous gate, run BEFORE queueing so a transaction retry of an event still
+   * waiting in the queue is recognised as a duplicate. False = drop the event.
+   */
+  private admit(event: WeakEvent): boolean {
+    // Reactions and redactions are owner-only signals checked by their handlers
+    if (event.type === "m.reaction" || event.type === "m.room.redaction") return true;
+    if (event.type !== "m.room.message") return false;
 
     // Deterministic anti-loop: the bridge marks messages it double-puppets as the
     // owner (mirroring the owner's Zalo-app messages). Never send those back to Zalo.
-    if ((event.content as Record<string, unknown>)?.[SELF_BRIDGE_MARKER]) return true;
+    if ((event.content as Record<string, unknown>)?.[SELF_BRIDGE_MARKER]) return false;
 
     // Only the owner's own messages bridge outbound; skip bridge-posted echoes
-    if (event.sender !== this.deps.ownerUserId) return true;
+    if (event.sender !== this.deps.ownerUserId) return false;
     // Idempotency + anti-loop: skip our own double-puppet posts (phone messages the
     // bridge mirrored into Beeper) and any transaction retry of an event handled here.
     // In-memory + synchronous, so it wins races the DB-backed hasEventId check can lose.
     if (event.event_id) {
-      if (this.deps.bridgedEventIds.has(event.event_id)) return true;
+      if (this.deps.bridgedEventIds.has(event.event_id)) return false;
       this.deps.bridgedEventIds.add(event.event_id);
       if (this.deps.bridgedEventIds.size > 5000) {
         for (const id of this.deps.bridgedEventIds) {
@@ -133,8 +186,17 @@ export class OutboundHandler {
         }
       }
     }
-    if (event.event_id && this.deps.store.hasEventId(event.event_id)) return true;
+    return !(event.event_id && this.deps.store.hasEventId(event.event_id));
+  }
 
+  private async dispatch(event: WeakEvent, portal: PortalRow): Promise<void> {
+    if (event.type === "m.reaction") await this.handleReaction(event, portal);
+    else if (event.type === "m.room.redaction") await this.handleRedaction(event, portal);
+    else await this.handleMessage(event, portal);
+  }
+
+  private async handleMessage(event: WeakEvent, portal: PortalRow): Promise<void> {
+    const roomId = portal.room_id;
     const content = event.content as {
       msgtype?: string;
       body?: string;
@@ -150,12 +212,12 @@ export class OutboundHandler {
       const source = mediaSource(content as Record<string, unknown>);
       if (source) {
         await this.handleMedia(event, portal, content.msgtype, source, content as MatrixMediaContent);
-        return true;
+        return;
       }
     }
     if (content.msgtype !== "m.text" || !content.body) {
-      await this.notice(event.room_id, "[bridge] this message type is not supported outbound yet");
-      return true;
+      await this.notice(roomId, "[bridge] this message type is not supported outbound yet");
+      return;
     }
 
     let body = content.body;
@@ -226,13 +288,12 @@ export class OutboundHandler {
           mentions,
         );
       }
-      if (result.msgId) this.deps.store.recordMessage(result.msgId, event.room_id, event.event_id ?? null, "outbound");
-      else if (event.event_id) this.deps.store.markOutboundHandled(event.event_id, event.room_id);
+      if (result.msgId) this.deps.store.recordMessage(result.msgId, roomId, event.event_id ?? null, "outbound");
+      else if (event.event_id) this.deps.store.markOutboundHandled(event.event_id, roomId);
     } catch (err) {
       this.deps.echo.cancel(portal.thread_id, body);
-      await this.notice(event.room_id, `⚠ Failed to deliver to Zalo: ${(err as Error).message}`);
+      await this.notice(roomId, `⚠ Failed to deliver to Zalo: ${(err as Error).message}`);
     }
-    return true;
   }
 
   private async handleMedia(
@@ -271,11 +332,14 @@ export class OutboundHandler {
       const data = source.file ? decryptAttachment(downloaded.buffer, source.file) : downloaded.buffer;
       // The real type travels in the event; an encrypted download is application/octet-stream
       const mimetype = content.info?.mimetype ?? downloaded.mimetype;
-      // m.image keeps the strict filename (a body like "IMG.HEIC" must not reroute a photo as a file)
+      // m.image names itself from `filename` only — its body is usually a caption or a generic label
       const nameHint = msgtype === "m.image" ? content.filename : (content.filename ?? (caption ? undefined : content.body));
       const filename = buildFilename(msgtype, nameHint, mimetype);
       let msgIds: string[];
-      if (msgtype === "m.image") {
+      // Only formats zca-js really uploads as a photo take the photo path; HEIC/BMP/
+      // AVIF etc. would be uploaded — and echoed back — as files, dodging the image marker
+      const photoName = msgtype === "m.image" ? zaloPhotoFilename(filename) : null;
+      if (photoName) {
         let width = 0;
         let height = 0;
         try {
@@ -285,9 +349,11 @@ export class OutboundHandler {
         } catch {
           // dimensions optional
         }
-        msgIds = await this.deps.zalo.sendImage(portal.thread_id, portal.thread_type, data, filename, width, height, caption, armer("image", true));
+        msgIds = await this.deps.zalo.sendImage(portal.thread_id, portal.thread_type, data, photoName, width, height, caption, armer("image", true));
+      } else if (msgtype === "m.image") {
+        msgIds = await this.sendAsFile(portal, data, filename, caption, armer);
       } else if (msgtype === "m.audio" && content["org.matrix.msc3245.voice"] !== undefined) {
-        msgIds = await this.sendVoiceNote(portal, data, mimetype, filename, armer);
+        msgIds = await this.sendVoiceNote(portal, data, mimetype, filename, armer, content.info?.duration);
       } else if (msgtype === "m.video") {
         msgIds = await this.sendNativeVideo(portal, data, mimetype, filename, caption, content, armer);
       } else {
@@ -299,19 +365,37 @@ export class OutboundHandler {
       if (msgIds.length === 0 && event.event_id) this.deps.store.markOutboundHandled(event.event_id, portal.room_id);
       for (const m of armedMedia) this.deps.echo.settleMedia(portal.thread_id, m.kind, m.token, msgIds);
     } catch (err) {
-      // If the send failed after the markers armed, disarm them so a real
-      // phone-sent message isn't swallowed by the suppressor
+      const what = msgtype.replace("m.", "");
+      if (err instanceof ZaloUploadTimeoutError) {
+        // Timeout ≠ failure: zca-js can't be cancelled and still posts the attachment
+        // if Zalo's file_done arrives late (its callback lives 5 min). Keep absorbing
+        // that echo instead of letting it land as a duplicate.
+        for (const m of armedMedia) this.deps.echo.extendMedia(portal.thread_id, m.kind, m.token, ZCA_UPLOAD_CALLBACK_TTL_MS);
+        await this.notice(
+          portal.room_id,
+          `⚠ Zalo has not confirmed the ${what} upload yet — it may still arrive within 5 minutes. Check Zalo before resending: ${err.message}`,
+        );
+        return;
+      }
+      // A send that failed after the markers armed: disarm the media marker so a real
+      // phone-sent file isn't swallowed. The caption marker is deliberately left to
+      // expire on its own (3s): zca-js posts a file's caption BEFORE uploading the
+      // file, so the caption may well have been delivered and its echo still due.
       for (const m of armedMedia) this.deps.echo.cancelMedia(portal.thread_id, m.kind, m.token);
-      if (captionArmed) this.deps.echo.cancel(portal.thread_id, caption);
-      await this.notice(event.room_id!, `⚠ Failed to send ${msgtype.replace("m.", "")} to Zalo: ${(err as Error).message}`);
+      const captionNote = captionArmed ? " (the caption may already have been delivered)" : "";
+      await this.notice(portal.room_id, `⚠ Failed to send ${what} to Zalo${captionNote}: ${(err as Error).message}`);
     }
   }
 
   /** Plain file attachment via zca-js sendMessage (also the fallback for voice/video). */
   private sendAsFile(portal: PortalRow, data: Buffer, filename: `${string}.${string}`, caption: string, armer: EchoArmer): Promise<string[]> {
-    const ext = filename.slice(filename.lastIndexOf(".") + 1);
-    const kind: EchoMediaKind = ZALO_IMAGE_EXTS.has(ext.toLowerCase()) ? "image" : "file";
-    return this.deps.zalo.sendFile(portal.thread_id, portal.thread_type, data, filename, caption, armer(kind, !ZALO_DESC_EXTS.has(ext)));
+    // An image extension makes zca-js upload it as a photo; normalise its case so
+    // zca-js's case-sensitive gif/caption checks agree with the marker kind we arm
+    const photoName = zaloPhotoFilename(filename);
+    const name = photoName ?? filename;
+    const ext = name.slice(name.lastIndexOf(".") + 1);
+    const kind: EchoMediaKind = photoName ? "image" : "file";
+    return this.deps.zalo.sendFile(portal.thread_id, portal.thread_type, data, name, caption, armer(kind, !ZALO_DESC_EXTS.has(ext)));
   }
 
   /**
@@ -325,11 +409,14 @@ export class OutboundHandler {
     mimetype: string,
     filename: `${string}.${string}`,
     armer: EchoArmer,
+    durationMs: number | undefined,
   ): Promise<string[]> {
-    const m4a = await this.transcoder.toM4aAac(data, extForMime(mimetype, "ogg"));
+    // Past the voice cap ffmpeg would truncate (-t): send the whole thing as a file instead
+    const tooLong = durationMs !== undefined && durationMs > this.transcoder.maxVoiceSeconds * 1000;
+    const m4a = tooLong ? null : await this.transcoder.toM4aAac(data, extForMime(mimetype, "ogg"));
     if (m4a) return this.deps.zalo.sendVoice(portal.thread_id, portal.thread_type, m4a, "voice.m4a", armer("voice", false));
     const srcExt = extForMime(mimetype, "");
-    if (srcExt === "m4a" || srcExt === "aac") {
+    if (!tooLong && (srcExt === "m4a" || srcExt === "aac")) {
       return this.deps.zalo.sendVoice(portal.thread_id, portal.thread_type, data, `voice.${srcExt}`, armer("voice", false));
     }
     console.warn(`[outbound] voice note (${mimetype}) could not be converted to AAC — sending as an audio file`);
@@ -357,7 +444,10 @@ export class OutboundHandler {
     const playable = probe ? isZaloPlayableMp4(probe) : mimetype === "video/mp4";
     let video = data;
     if (!playable) {
-      const mp4 = await this.transcoder.toH264Mp4(data, inExt);
+      // Past the video cap ffmpeg would truncate (-t) — and burn minutes of CPU first
+      const durationMs = probe?.durationMs ?? content.info?.duration;
+      const tooLong = durationMs !== undefined && durationMs > this.transcoder.maxVideoSeconds * 1000;
+      const mp4 = tooLong ? null : await this.transcoder.toH264Mp4(data, inExt);
       if (!mp4) {
         console.warn(`[outbound] video (${mimetype}) could not be converted to H.264 MP4 — sending as a file`);
         return this.sendAsFile(portal, data, filename, caption, armer);
