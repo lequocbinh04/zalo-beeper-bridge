@@ -13,9 +13,9 @@ A self-hosted [Matrix](https://matrix.org/) application service that bridges a p
 | Videos | ✅ (with thumbnail) | ✅ (native, inline-playable; transcoded to H.264/AAC MP4 when needed) |
 | Voice notes | ✅ (transcoded to OGG/Opus voice messages) | ✅ (native Zalo voice; transcoded to M4A/AAC) |
 | Files | ✅ | ✅ |
-| GIFs | ✅ | — |
+| GIFs | ✅ | ✅ (native animated Zalo GIF) |
 | Links / shared cards, contact cards, locations | ✅ | — |
-| Stickers | ✅ (native `m.sticker`) | — |
+| Stickers | ✅ (native `m.sticker`) | ✅ (native Zalo sticker when it came from Zalo; other stickers are sent as an image) |
 | Reactions | ✅ | ✅ |
 | Replies / quotes | ✅ | ✅ |
 | Message recall | ✅ (redacts the bridged message) | ✅ |
@@ -35,7 +35,7 @@ Plus: ghost users with real names + avatars, portal rooms auto-created on first 
 
 Typing indicators are disabled in both directions (inbound mirroring was switched off in `0e7aaef`); the plumbing is in place — uncomment the `typing` handlers in `src/index.ts` to re-enable. Edits made in Beeper are re-sent to Zalo as a fresh message (Zalo has no edit API), not an in-place edit.
 
-**Not implemented:** Zalo→Beeper edit sync (no Zalo Web client library exposes an edit event; with `logging.level: debug` the bridge logs unrecognized frames so one can be captured), outbound stickers/GIFs/locations.
+**Not implemented:** Zalo→Beeper edit sync (no Zalo Web client library exposes an edit event; with `logging.level: debug` the bridge logs unrecognized frames so one can be captured), outbound locations. Portals publish `com.beeper.room_features`, so Beeper's composer only offers what the bridge can deliver (stickers, GIFs, voice, files, the reactions Zalo supports).
 
 ## Requirements
 
