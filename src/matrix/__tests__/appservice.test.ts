@@ -8,6 +8,8 @@ import {
   HANDLER_TIMEOUT_MS,
   PROXY_RECONNECT_GAP_MS,
   createInboundEventDispatcher,
+  createTransactionHook,
+  type InboundCrypto,
   setProxyReconnectListener,
   setTransactionAckHook,
 } from "../appservice.ts";
@@ -210,5 +212,79 @@ describe("patched onTransaction (deferred ack)", () => {
     onTransaction.call(as, { body: { events: [] }, params: { txnId: "t2" } }, fakeRes());
     await vi.advanceTimersByTimeAsync(1);
     expect(onReconnect).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("createTransactionHook (E2EE)", () => {
+  const encrypted = (overrides: Partial<WeakEvent> = {}) =>
+    messageEvent({ type: "m.room.encrypted", event_id: "$enc", content: { algorithm: "m.megolm.v1.aes-sha2", ciphertext: "x" }, ...overrides });
+
+  function fakeCrypto(decrypt: (e: WeakEvent) => Promise<WeakEvent | null>) {
+    const order: string[] = [];
+    const crypto: InboundCrypto = {
+      processTransaction: vi.fn(async () => {
+        order.push("crypto");
+      }),
+      decryptEvent: vi.fn(async (e: WeakEvent) => {
+        order.push(`decrypt:${e.event_id}`);
+        return decrypt(e);
+      }),
+    };
+    return { crypto, order };
+  }
+
+  it("without crypto, dispatches events unchanged (existing behaviour)", async () => {
+    const dispatched: WeakEvent[] = [];
+    const hook = createTransactionHook(async (e) => {
+      dispatched.push(e);
+    });
+    await hook({ events: [messageEvent(), encrypted()] });
+    expect(dispatched.map((e) => e.type)).toEqual(["m.room.message", "m.room.encrypted"]);
+  });
+
+  it("feeds crypto data BEFORE dispatching, then hands handlers the decrypted event", async () => {
+    const { crypto, order } = fakeCrypto(async (e) => ({ ...e, type: "m.room.message", content: { msgtype: "m.text", body: "plain" } }));
+    const dispatched: WeakEvent[] = [];
+    const hook = createTransactionHook(
+      async (e) => {
+        order.push(`dispatch:${e.event_id}`);
+        dispatched.push(e);
+      },
+      { crypto },
+    );
+    const body = { events: [encrypted()], to_device: [] };
+    await hook(body);
+    expect(crypto.processTransaction).toHaveBeenCalledWith(body);
+    expect(order).toEqual(["crypto", "decrypt:$enc", "dispatch:$enc"]);
+    expect(dispatched[0]).toMatchObject({ type: "m.room.message", event_id: "$enc", content: { body: "plain" } });
+  });
+
+  it("skips events that cannot be decrypted yet (they come back via the late handler)", async () => {
+    const { crypto } = fakeCrypto(async () => null);
+    const dispatch = vi.fn(async () => undefined);
+    await createTransactionHook(dispatch, { crypto })({ events: [encrypted(), messageEvent({ event_id: "$plain" })] });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ event_id: "$plain" }));
+  });
+
+  it("drops the bridge's own echoes before trying to decrypt them", async () => {
+    const { crypto } = fakeCrypto(async (e) => e);
+    const dispatch = vi.fn(async () => undefined);
+    await createTransactionHook(dispatch, { crypto, isAppserviceUser: (s) => s.startsWith("@sh-zalo") })({
+      events: [encrypted({ sender: "@sh-zalo_1:beeper.local" })],
+    });
+    expect(crypto.decryptEvent).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("keeps dispatching plaintext traffic when crypto processing fails", async () => {
+    const crypto: InboundCrypto = {
+      processTransaction: async () => Promise.reject(new Error("olm down")),
+      decryptEvent: async () => Promise.reject(new Error("olm down")),
+    };
+    const dispatch = vi.fn(async () => undefined);
+    await createTransactionHook(dispatch, { crypto })({ events: [messageEvent({ event_id: "$p" }), encrypted()] });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ event_id: "$p" }));
   });
 });

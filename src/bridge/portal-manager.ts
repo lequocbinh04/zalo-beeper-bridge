@@ -20,12 +20,33 @@ export interface PortalContext {
 /** Retry window for a failed owner auto-join — backoff, not never. */
 export const OWNER_JOIN_RETRY_MS = 60_000;
 
+export interface PortalManagerOptions {
+  /** `e2ee.enabled`: create new portals encrypted, with the bridge bot as a member. */
+  encryption?: boolean;
+}
+
+/**
+ * Initial state for an encrypted portal (what mautrix-go bridges send):
+ *  - m.room.encryption: megolm; rotation left at the spec defaults (1 week / 100 msgs).
+ *  - io.element.functional_members: marks the bridge bot as a service member, so
+ *    clients keep naming/rendering a DM after the peer even though the bot is in it.
+ * The bot MUST be in every encrypted portal: clients only share room keys with
+ * members' devices, and the bot's device is the one that decrypts for the bridge.
+ */
+export function encryptedPortalInitialState(botMxid: string): Array<{ type: string; state_key: string; content: Record<string, unknown> }> {
+  return [
+    { type: "m.room.encryption", state_key: "", content: { algorithm: "m.megolm.v1.aes-sha2" } },
+    { type: "io.element.functional_members", state_key: "", content: { service_members: [botMxid] } },
+  ];
+}
+
 export class PortalManager {
   private readonly bridge: Bridge;
   private readonly store: MappingStore;
   private readonly puppets: PuppetRegistry;
   private readonly ownerUserId: string;
   private readonly branding: NetworkBranding;
+  private readonly options: PortalManagerOptions;
   private readonly inFlight = new Map<string, Promise<PortalRow>>();
   /** roomIds where the owner's auto-join succeeded this run */
   private readonly ownerJoined = new Set<string>();
@@ -34,12 +55,13 @@ export class PortalManager {
   /** "roomId|ghostMxid" pairs whose join + room profile were ensured this run */
   private readonly ghostJoined = new Set<string>();
 
-  constructor(bridge: Bridge, store: MappingStore, puppets: PuppetRegistry, ownerUserId: string, branding: NetworkBranding) {
+  constructor(bridge: Bridge, store: MappingStore, puppets: PuppetRegistry, ownerUserId: string, branding: NetworkBranding, options: PortalManagerOptions = {}) {
     this.bridge = bridge;
     this.store = store;
     this.puppets = puppets;
     this.ownerUserId = ownerUserId;
     this.branding = branding;
+    this.options = options;
   }
 
   /** Re-emit the network state event on every existing portal (branding backfill). */
@@ -118,19 +140,31 @@ export class PortalManager {
 
   private async createPortal(ctx: PortalContext): Promise<PortalRow> {
     let row: PortalRow;
+    const botMxid = this.bridge.getBot().getUserId();
+    // Encryption is only added when enabled, so the unencrypted path stays byte-identical.
+    const encrypted = this.options.encryption ? { initial_state: encryptedPortalInitialState(botMxid) } : {};
     if (ctx.threadType === "user") {
       // DM portal: created BY the ghost so Beeper renders it as a direct chat
       const ghostIntent = await this.puppets.ensurePuppet(ctx.senderId, ctx.senderName);
       const { room_id } = await ghostIntent.createRoom({
         createAsClient: true,
         options: {
-          invite: [this.ownerUserId],
+          invite: this.options.encryption ? [this.ownerUserId, botMxid] : [this.ownerUserId],
           is_direct: true,
           preset: "trusted_private_chat",
           name: ctx.senderName,
+          ...encrypted,
         },
       });
       row = { thread_id: ctx.threadId, thread_type: "user", room_id, name: ctx.senderName ?? null };
+      if (this.options.encryption) {
+        // Join BEFORE the first message so the bot's device is a member when the
+        // owner's client decides who gets the room key for replies.
+        await this.bridge
+          .getIntent()
+          .join(room_id)
+          .catch((err: Error) => console.warn(`[e2ee] bridge bot could not join DM portal ${room_id} (replies from Beeper will not decrypt):`, err.message));
+      }
     } else {
       const groupName = (await ctx.resolveGroupName?.(ctx.threadId).catch(() => null)) ?? `Zalo group ${ctx.threadId.slice(-6)}`;
       const { room_id } = await this.bridge.getIntent().createRoom({
@@ -138,6 +172,7 @@ export class PortalManager {
           invite: [this.ownerUserId],
           preset: "private_chat",
           name: groupName,
+          ...encrypted,
         },
       });
       row = { thread_id: ctx.threadId, thread_type: "group", room_id, name: groupName };
@@ -145,7 +180,7 @@ export class PortalManager {
     this.store.insertPortal(row);
     // Network state must be sent by the room creator (ghost for DM, bot for group)
     const brandIntent = ctx.threadType === "user" ? this.puppets.intentFor(ctx.senderId) : this.bridge.getIntent();
-    await tagPortalNetwork(brandIntent, row.room_id, row.thread_id, row.name ?? this.branding.name, row.thread_type, this.branding, this.bridge.getBot().getUserId());
+    await tagPortalNetwork(brandIntent, row.room_id, row.thread_id, row.name ?? this.branding.name, row.thread_type, this.branding, botMxid);
     await this.ensureOwnerJoined(row.room_id);
     return row;
   }

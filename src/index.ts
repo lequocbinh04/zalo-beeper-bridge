@@ -15,6 +15,8 @@ import { createBridge, startBridge } from "./matrix/appservice.ts";
 import { AVATAR_MAX_BYTES, createZaloStateMachine } from "./matrix/beeper-bridge-state.ts";
 import { fetchMediaCapped } from "./bridge/media-handler.ts";
 import { handleBotEvent, type BotCommandContext } from "./matrix/bot-commands.ts";
+import { BridgeCrypto } from "./matrix/e2ee/bridge-crypto.ts";
+import { installSendEncryption } from "./matrix/e2ee/outgoing.ts";
 import { ensureNetworkIdentity } from "./matrix/network-branding.ts";
 import { ZaloClient } from "./zalo/zalo-client.ts";
 
@@ -47,6 +49,12 @@ const ctx: BotCommandContext = {
 
 const echo = new EchoSuppressor();
 
+// End-to-bridge encryption (opt-in, docs/e2ee-design.md). Created before the bridge so
+// the transaction hook can decrypt; started once the appservice is listening.
+const e2ee = config.e2ee.enabled
+  ? new BridgeCrypto({ homeserverUrl: config.matrix.homeserverUrl, storePath: config.e2ee.storePath, deviceDisplayName: `${config.network.name} bridge` })
+  : null;
+
 const bridge = await createBridge(
   config,
   async (event) => {
@@ -76,6 +84,7 @@ const bridge = await createBridge(
     },
     // Set for real once the registration is parsed below (events only flow after that).
     isAppserviceUser: (sender) => appserviceUserFilter(sender),
+    crypto: e2ee ?? undefined,
   },
 );
 ctx.bridge = bridge;
@@ -113,7 +122,7 @@ const branding = {
 const bridgedEventIds = new Set<string>();
 
 const puppets = new PuppetRegistry(bridge, store, config.matrix.domain, (uid) => zalo.getUserProfile(uid), bridgeAppId);
-const portals = new PortalManager(bridge, store, puppets, config.matrix.owner, branding);
+const portals = new PortalManager(bridge, store, puppets, config.matrix.owner, branding, { encryption: config.e2ee.enabled });
 const inbound = new InboundHandler({
   bridge,
   store,
@@ -197,6 +206,29 @@ zalo.on("reaction", (ev) => void presence.handleReaction(ev).catch((err) => cons
 // Appservice MUST be up before the Zalo listener: intents throw pre-initialise,
 // and the old_messages replay burst arrives immediately on ws connect
 await startBridge(bridge, config);
+if (e2ee) {
+  // Wrap MatrixClient.sendEvent (shared by every intent) BEFORE anything can send:
+  // sends to encrypted rooms then wait for the device instead of leaking plaintext.
+  installSendEncryption(Object.getPrototypeOf(bridge.getIntent().matrixClient) as object, e2ee);
+  e2ee.setBotJoiner(async (roomId) => {
+    await bridge.getIntent().join(roomId);
+  });
+  e2ee.setUndecryptableHandler(async (event) => {
+    if (event.sender !== config.matrix.owner) return;
+    await bridge.getIntent().sendMessage(event.room_id, {
+      msgtype: "m.notice",
+      body: "⚠️ The bridge could not decrypt one of your messages (its key never arrived), so it was not sent to Zalo. Please send it again.",
+    });
+  });
+  try {
+    await e2ee.start({ asToken, botUserId: bridge.getBot().getUserId(), isAppserviceUser: (u) => appserviceUserFilter(u) });
+  } catch (err) {
+    // Fail fast like loadConfig: running with encryption half-set-up would leave
+    // encrypted rooms unable to send (fail-closed) and silently drop Beeper messages.
+    console.error("[e2ee] setup failed — fix it or set e2ee.enabled: false in config.yaml:", err);
+    process.exit(1);
+  }
+}
 await ensureNetworkIdentity(bridge, branding);
 // Backfill the network chip on portals created before branding existed
 void portals.rebrandExistingPortals().catch((err) => console.warn("portal rebrand failed:", err));
@@ -236,6 +268,8 @@ function handleShutdownSignal(signal: string): void {
   }
   // Close the appservice listener so no new transactions arrive; the process then exits
   // naturally once in-flight sends settle and the event loop drains.
+  // (The E2EE OlmMachine is deliberately NOT closed: an in-flight encrypt touching a
+  // closed machine panics in the native binding, and its SQLite store is crash-safe.)
   void bridge.close().catch((err: Error) => console.warn("bridge close failed:", err.message));
 }
 
