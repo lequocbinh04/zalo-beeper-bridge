@@ -45,3 +45,17 @@ e2ee:
   # up with bridge.db and NEVER commit it. Optional env ZALO_BRIDGE_E2EE_PASSPHRASE
   # encrypts it at rest; otherwise a random key is kept in <storePath>/store.key (0600).
   storePath: bridge-crypto
+
+backfill:
+  # History backfill (connect replay + the `sync` command); messages keep their real
+  # Zalo timestamps. Group history uses Zalo's cloud-message API (max 200).
+  groupMessages: 30
+  # Zalo has no per-DM history API: DM backfill pages through recent messages across
+  # ALL DMs, bounded by count, age and page count.
+  dmMaxMessages: 100
+  dmMaxAgeHours: 168
+  dmMaxPages: 5
+  pageTimeoutMs: 10000
+  # Catch-up history older than this lands read and silent (0 = only your own
+  # messages and `sync` backfill are silent).
+  unreadHoursThreshold: 24

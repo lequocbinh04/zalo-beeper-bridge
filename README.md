@@ -10,26 +10,39 @@ A self-hosted [Matrix](https://matrix.org/) application service that bridges a p
 |------|:---:|:---:|
 | Text (DM + group) | ✅ | ✅ |
 | Photos | ✅ | ✅ |
+| Videos | ✅ (with thumbnail) | ✅ (native, inline-playable; transcoded to H.264/AAC MP4 when needed) |
+| Voice notes | ✅ (transcoded to OGG/Opus voice messages) | ✅ (native Zalo voice; transcoded to M4A/AAC) |
+| Files | ✅ | ✅ |
+| GIFs | ✅ | — |
+| Links / shared cards, contact cards, locations | ✅ | — |
 | Stickers | ✅ (native `m.sticker`) | — |
 | Reactions | ✅ | ✅ |
 | Replies / quotes | ✅ | ✅ |
-| Message recall | — | ✅ |
+| Message recall | ✅ (redacts the bridged message) | ✅ |
 | Read receipts | ✅ | ✅ |
 | Typing indicators | — (disabled) | — (disabled) |
 | Own messages sent from the phone | ✅ (double-puppeted) | n/a |
+| History backfill | ✅ (original timestamps and order) | n/a |
+| End-to-bridge encryption | ✅ (opt-in, `e2ee.enabled`) | ✅ |
 
-Plus: ghost users with real names + avatars, portal rooms auto-created on first message, a `sync` command to backfill pinned conversations and groups, Zalo network branding (name + logo), Beeper remote-account state publishing (CONNECTED / TRANSIENT_DISCONNECT / DISCONNECTED / LOGGED_OUT, kept fresh by a heartbeat so the network chip never silently expires), listener auto-reconnect with exponential backoff, conservative outbound rate limiting, and encrypted credential storage at rest.
+Plus: ghost users with real names + avatars, portal rooms auto-created on first message, a `sync` command to backfill pinned conversations, groups and recent DMs, Zalo network branding (name + logo), Beeper remote-account state publishing (CONNECTED / TRANSIENT_DISCONNECT / DISCONNECTED / LOGGED_OUT, kept fresh by a heartbeat so the network chip never silently expires), listener auto-reconnect with exponential backoff, conservative outbound rate limiting, and encrypted credential storage at rest.
+
+**Media** conversion uses `ffmpeg`/`ffprobe` (paths under `media:` in `config.yaml`). Without them, voice notes and videos fall back to plain file sends. Conversions are capped in duration, output size and concurrency.
+
+**History** keeps each message's real Zalo timestamp. When hungryserv advertises `com.beeper.batch_sending`, older history is inserted before existing messages via Beeper's batch-send API; otherwise messages are sent with `?ts=`. Catch-up history (messages that arrived while the bridge was down) notifies normally; history older than `backfill.unreadHoursThreshold`, your own messages, and `sync` backfill land silently as read. Zalo has no per-DM history API, so DM backfill pages through recent messages across all DMs (bounded by `backfill.dm*`); group backfill uses Zalo's cloud-message API, which may only return messages from after this login.
+
+**Encryption** (off by default, see [`docs/e2ee-design.md`](docs/e2ee-design.md)): the bridge bot gets its own crypto device, new portals are created encrypted, and messages, media and backfilled history are encrypted before they reach Beeper's servers. Anything that cannot be encrypted fails instead of being sent in plaintext.
 
 Typing indicators are disabled in both directions (inbound mirroring was switched off in `0e7aaef`); the plumbing is in place — uncomment the `typing` handlers in `src/index.ts` to re-enable. Edits made in Beeper are re-sent to Zalo as a fresh message (Zalo has no edit API), not an in-place edit.
 
-**Not implemented:** voice/video/file outbound, Zalo→Beeper recall & edit sync, historical backfill with original timestamps, E2EE bridging.
+**Not implemented:** Zalo→Beeper edit sync (no Zalo Web client library exposes an edit event; with `logging.level: debug` the bridge logs unrecognized frames so one can be captured), outbound stickers/GIFs/locations.
 
 ## Requirements
 
 - macOS or Linux (Windows via WSL)
 - Node.js 22+ (uses native TypeScript execution — no build step)
 - A Beeper account and [`bbctl`](https://github.com/beeper/bridge-manager)
-- `ffmpeg` and Python 3 (bbctl prerequisites)
+- `ffmpeg` and Python 3 (bbctl prerequisites; the bridge also uses `ffmpeg`/`ffprobe` for voice and video conversion)
 - A Zalo account you can log in to by scanning a QR code
 
 ## Setup
@@ -91,6 +104,8 @@ bbctl proxy -r registration.yaml          # proxies Beeper <-> the bridge over a
 
 The bridge writes its own diagnostics to stdout; for 24/7 operation under launchd, copy `deploy/launchd/*.plist` to `~/Library/LaunchAgents/` and replace the `REPLACE_WITH_*` placeholders with your absolute Node/repo paths (launchd does not expand `~`). Both plists log into `logs/` inside the repo — the bridge creates that directory on boot, but create it once yourself (`mkdir -p logs`) before the first launchd start, since launchd opens the log files before the process runs. See `docs/deployment-guide.md` and `docs/troubleshooting-runbook.md`.
 
+On a Linux server, use the systemd units in `deploy/systemd/` and `deploy/deploy.sh` instead; `deploy/README-server.md` walks through the bbctl login/register and first start.
+
 ### 4. Log in to Zalo
 
 In Beeper, open a chat with the bridge bot `@sh-zalobot:beeper.local` and send:
@@ -113,7 +128,7 @@ Send these to the bridge bot in its management chat (owner only):
 | `login` | start QR login to Zalo |
 | `logout` | log out and clear saved credentials |
 | `status` | login state, listener state, uptime |
-| `sync` | pre-create portals for pinned conversations + top groups and backfill recent group history |
+| `sync` | pre-create portals for pinned conversations + top groups and backfill recent group and DM history (silently, with original timestamps) |
 
 ## Architecture
 
@@ -148,7 +163,7 @@ Source lives under `src/` (ESM TypeScript run directly by Node 22+). All `zca-js
 ## Security & privacy
 
 - Zalo session credentials are stored **AES-256-GCM encrypted** at rest (`src/zalo/credential-store.ts`), with the key in a sibling `0600` file. Never commit `zalo-creds.*`, `config.yaml`, `registration.yaml`, or `bridge.db` — they are gitignored.
-- The bridge runs entirely on your machine; message content is only ever sent to Beeper (your homeserver) and Zalo.
+- The bridge runs entirely on your machine; message content is only ever sent to Beeper (your homeserver) and Zalo. With `e2ee.enabled: true`, content reaching Beeper is end-to-end encrypted between the bridge and your Beeper devices.
 - Outbound traffic is rate-limited and the listener pauses on ban-suspicion signals to reduce risk to the account.
 
 ## Acknowledgements
